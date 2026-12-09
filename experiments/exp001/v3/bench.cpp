@@ -54,6 +54,16 @@ std::vector<int> cpus(){cpu_set_t m;CPU_ZERO(&m);if(sched_getaffinity(0,sizeof(m
 void pin(int c){cpu_set_t m;CPU_ZERO(&m);CPU_SET(c,&m);if(pthread_setaffinity_np(pthread_self(),sizeof(m),&m))std::abort();}
 uint64_t pct(const std::vector<uint64_t>& x,size_t p){return x.empty()?0:x[(x.size()*p+999)/1000-1];}
 int main(int argc,char** argv)try{
+    if(argc==2&&std::string(argv[1])=="--self-test"){
+        for(bool locked:{false,true}){
+            Channel q(3,locked);Op a,b,c,d;std::vector<Op*> in{&a,&b,&c,&d},out;
+            if(q.push(in)!=3||q.push(in)!=0||q.pop(out,2)!=2||out!=std::vector<Op*>{&a,&b})throw std::runtime_error("ring full/FIFO");
+            if(q.push(std::vector<Op*>{&d,&a})!=2)throw std::runtime_error("ring wrap push");
+            out.clear();
+            if(q.pop(out,4)!=3||out!=std::vector<Op*>{&c,&d,&a}||q.pop(out,4)!=0)throw std::runtime_error("ring wrap/FIFO");
+        }
+        std::cout<<"PASS channel capacity and wraparound\n";return 0;
+    }
     if(argc!=15)throw std::runtime_error("mode transport workers clients keys rate duration_ms workload write_pct capacity batch pin first_touch seed");
     const std::string mode=argv[1],transport=argv[2],workload=argv[8],touch=argv[13];
     const size_t W=std::stoull(argv[3]),C=std::stoull(argv[4]),K=std::stoull(argv[5]),rate=std::stoull(argv[6]),ms=std::stoull(argv[7]),wr=std::stoull(argv[9]),cap=std::stoull(argv[10]),batch=std::stoull(argv[11]),pinned=std::stoull(argv[12]);
@@ -84,6 +94,8 @@ int main(int argc,char** argv)try{
     std::atomic<bool> done{false};uint64_t start=0,cpu_start=0;
     std::barrier gate(static_cast<std::ptrdiff_t>(W+C),[&]() noexcept{cpu_start=cpu_ns();start=ns()+1000000;});
     std::vector<std::thread> workers,clients;
+    struct alignas(64) BatchStats{uint64_t calls=0,max_accepted=0;};
+    std::vector<BatchStats> stats(C);
     for(size_t w=0;w<W;++w)workers.emplace_back([&,w]{
         if(pinned)pin(allowed[w]);
         if(touch=="worker")for(size_t i=0;i<sizes[w];++i)rows[w][i].value=0;
@@ -125,6 +137,7 @@ int main(int argc,char** argv)try{
             }
             for(size_t w=0;w<W;++w)if(!pending[w].empty()){
                 const auto accepted=channels[c*W+w]->push(pending[w]);
+                ++stats[c].calls;stats[c].max_accepted=std::max(stats[c].max_accepted,uint64_t(accepted));
                 for(size_t j=accepted;j<pending[w].size();++j)pending[w][j]->rejected=true;
             }
         }
@@ -164,6 +177,8 @@ int main(int argc,char** argv)try{
         if(version!=expected[key])throw std::runtime_error("history final");
     }
     for(auto* v:{&latency,&lag,&service})std::sort(v->begin(),v->end());
-    std::cout<<offered<<','<<completed<<','<<rejected<<','<<in_window<<','<<double(completed)*1e9/double(last-start)<<','<<double(in_window)*1000/ms<<','<<pct(latency,500)<<','<<pct(latency,990)<<','<<pct(latency,999)<<','<<pct(lag,990)<<','<<pct(service,990)<<','<<last-start-ms*1000000ULL<<','<<(completed?double(cpu_end-cpu_start)/completed:0)<<'\n';
+    uint64_t publications=0,max_accepted=0;
+    for(const auto& st:stats){publications+=st.calls;max_accepted=std::max(max_accepted,st.max_accepted);}
+    std::cout<<offered<<','<<completed<<','<<rejected<<','<<in_window<<','<<double(completed)*1e9/double(last-start)<<','<<double(in_window)*1000/ms<<','<<pct(latency,500)<<','<<pct(latency,990)<<','<<pct(latency,999)<<','<<pct(lag,990)<<','<<pct(service,990)<<','<<last-start-ms*1000000ULL<<','<<publications<<','<<max_accepted<<','<<(completed?double(cpu_end-cpu_start)/completed:0)<<'\n';
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
