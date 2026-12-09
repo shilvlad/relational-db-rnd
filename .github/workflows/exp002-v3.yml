@@ -1,0 +1,39 @@
+name: EXP-002 adaptive
+on:
+  pull_request:
+    paths:
+      - 'experiments/exp002/v3/**'
+      - '.github/workflows/exp002-v3.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 experiments/exp002/v3/run.py --columns 8,32 --keys 1024 --ops 200000 --write-pct 80 --old-read-pct 50 --hold-ops 10000,100000 --hot-pct 50 --hot-shift-ops 0,20000 --checkpoint-intervals 8,32,128 --trials 3 --out results/exp002-v3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exp002-v3-pilot
+          path: |
+            results/exp002-v3/*.csv
+            results/exp002-v3/environment.json
+  sanitize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ASAN_OPTIONS: halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 experiments/exp002/v3/run.py --columns 8,32 --keys 64 --ops 4096 --write-pct 0,80,100 --hold-ops 0,1000 --hot-pct 50 --hot-shift-ops 0,512 --gc-every 100 --checkpoint-intervals 1,3,128 --trials 1 --sanitize --out results/exp002-v3-sanitize
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exp002-v3-sanitize
+          path: |
+            results/exp002-v3-sanitize/*.csv
+            results/exp002-v3-sanitize/environment.json
