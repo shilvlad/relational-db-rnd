@@ -1,0 +1,39 @@
+name: EXP-002 hybrid
+on:
+  pull_request:
+    paths:
+      - 'experiments/exp002/v2/**'
+      - '.github/workflows/exp002-v2.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 experiments/exp002/v2/run.py --columns 8,32 --keys 1024 --ops 200000 --write-pct 20,80 --hold-ops 0,10000 --hot-pct 0,50 --checkpoint-intervals 8,32,128 --trials 3 --out results/exp002-v2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exp002-v2-pilot
+          path: |
+            results/exp002-v2/*.csv
+            results/exp002-v2/environment.json
+  sanitize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ASAN_OPTIONS: halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 experiments/exp002/v2/run.py --columns 8,32 --keys 64 --ops 4096 --write-pct 0,20,100 --hold-ops 0,1000 --hot-pct 0,50 --gc-every 100 --checkpoint-intervals 1,3,128 --trials 1 --sanitize --out results/exp002-v2-sanitize
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exp002-v2-sanitize
+          path: |
+            results/exp002-v2-sanitize/*.csv
+            results/exp002-v2-sanitize/environment.json
