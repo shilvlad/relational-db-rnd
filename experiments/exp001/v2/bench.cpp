@@ -55,25 +55,32 @@ uint64_t cpu_ns() {
     if(clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&ts)!=0) std::abort();
     return uint64_t(ts.tv_sec)*1000000000ULL+uint64_t(ts.tv_nsec);
 }
-struct ClientResult { std::vector<uint64_t> ns; uint64_t writes=0, checksum=0; Clock::time_point start, end; };
+struct History {
+    size_t key; bool write;
+    uint64_t value, begin, end;
+};
+struct ClientResult { std::vector<uint64_t> ns; std::vector<History> history; uint64_t writes=0, checksum=0; Clock::time_point start, end; };
 uint64_t percentile(const std::vector<uint64_t>& v, size_t p) {
     return v[(v.size()*p+999)/1000-1];
 }
 int main(int argc, char** argv) try {
-    if (argc != 13) throw std::runtime_error("usage: bench direct|shared|affinity|owner workers clients keys ops uniform|hot|zipf|local seed write_pct pin(0|1) scan|queue sample_every stripes");
+    if (argc != 14) throw std::runtime_error("usage: bench direct|shared|affinity|owner workers clients keys ops uniform|hot|zipf|local seed write_pct pin(0|1) scan|queue sample_every stripes verify(0|1)");
     const std::string mode=argv[1], workload=argv[6];
     const size_t workers=std::stoull(argv[2]), clients=std::stoull(argv[3]), keys=std::stoull(argv[4]), ops=std::stoull(argv[5]);
     const uint64_t seed=std::stoull(argv[7]);
     const size_t write_pct=std::stoull(argv[8]), pin=std::stoull(argv[9]), sample_every=std::stoull(argv[11]), stripe_count=std::stoull(argv[12]);
     const std::string transport=argv[10];
+    const size_t verify=std::stoull(argv[13]);
     const bool direct=mode=="direct";
     const bool queued=transport=="queue";
-    if ((mode!="direct" && mode!="shared" && mode!="affinity" && mode!="owner") || (workload!="uniform" && workload!="hot" && workload!="zipf" && workload!="local") || !workers || workers>256 || !clients || clients>1024 || keys<workers || keys>(1ULL<<27) || ops<64 || ops>10000000 || write_pct>100 || pin>1 || !sample_every || sample_every>ops || !stripe_count || stripe_count>1048576 || (transport!="scan" && transport!="queue") || (direct && queued)) throw std::runtime_error("invalid parameters");
+    if ((mode!="direct" && mode!="shared" && mode!="affinity" && mode!="owner") || (workload!="uniform" && workload!="hot" && workload!="zipf" && workload!="local") || !workers || workers>256 || !clients || clients>1024 || keys<workers || keys>(1ULL<<27) || ops<64 || ops>10000000 || write_pct>100 || pin>1 || verify>1 || !sample_every || sample_every>ops || !stripe_count || stripe_count>1048576 || (transport!="scan" && transport!="queue") || (direct && queued)) throw std::runtime_error("invalid parameters");
     const size_t warmup=std::min<size_t>(ops/5,10000);
     const auto cpus=allowed_cpus();
     const size_t server_threads=direct ? 0 : workers;
     if(pin && server_threads+clients>cpus.size()) throw std::runtime_error("not enough allowed CPUs for distinct thread placement");
     if (clients > 50000000ULL/(warmup+ops)) throw std::runtime_error("request trace exceeds 50 million entries");
+    if(verify && clients > 100000ULL/(warmup+ops)) throw std::runtime_error("history verification limited to 100000 operations");
+    std::atomic<uint64_t> event{0};
     std::vector<double> zipf;
     if(workload=="zipf"){
         zipf.reserve(keys);
@@ -109,6 +116,7 @@ int main(int argc, char** argv) try {
             expected_by_key[request.key]+=request.write;
         }
         results[c].ns.reserve(ops/sample_every+1);
+        if(verify) results[c].history.reserve(warmup+ops);
     }
     std::atomic<bool> stop{false};
     std::barrier ready(static_cast<std::ptrdiff_t>(server_threads+clients));
@@ -170,7 +178,9 @@ int main(int argc, char** argv) try {
             const auto r=requests[c][i];
             const bool sample=i>=warmup && (i-warmup)%sample_every==0;
             const auto begin=sample ? Clock::now() : Clock::time_point{};
-            if(direct) result.checksum+=execute(r);
+            const uint64_t invocation=verify ? event.fetch_add(1) : 0;
+            uint64_t reply;
+            if(direct) reply=execute(r);
             else {
                 b.request=r;
                 const size_t target=mode=="shared" ? (c+i)%workers : r.key%workers;
@@ -185,9 +195,11 @@ int main(int argc, char** argv) try {
                     size_t spins=0;
                     while(b.state.load(std::memory_order_acquire)!=-1){if(++spins>=64){std::this_thread::yield();spins=0;}}
                 }
-                result.checksum+=b.reply;
+                reply=b.reply;
                 b.state.store(0,std::memory_order_relaxed);
             }
+            if(verify) result.history.push_back({r.key,r.write,reply,invocation,event.fetch_add(1)});
+            result.checksum+=reply;
             result.writes+=r.write;
             if(sample) result.ns.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-begin).count());
         }
@@ -213,8 +225,42 @@ int main(int argc, char** argv) try {
         actual+=value;
     }
     if(expected!=actual) throw std::runtime_error("lost updates: final sum mismatch");
+    if(verify){
+        // A counter's returned value fixes its position relative to all increments.
+        // Equal-value reads commute; the write returning v precedes reads of v.
+        // A linearization exists iff these ordered groups do not violate real-time order.
+        std::vector<History> h;
+        for(const auto& r:results) h.insert(h.end(),r.history.begin(),r.history.end());
+        std::sort(h.begin(),h.end(),[](const auto& a,const auto& b){
+            if(a.key!=b.key)return a.key<b.key;
+            if(a.value!=b.value)return a.value<b.value;
+            return a.write>b.write;
+        });
+        size_t pos=0;
+        while(pos<h.size()){
+            const auto key=h[pos].key;
+            uint64_t last_write=0, prior_begin=0;
+            while(pos<h.size() && h[pos].key==key){
+                const auto value=h[pos].value;
+                const bool write=h[pos].write;
+                if(write){
+                    if(value!=++last_write) throw std::runtime_error("history: duplicate or missing increment result");
+                } else if(value!=last_write) throw std::runtime_error("history: read of nonexistent counter version");
+                uint64_t min_end=std::numeric_limits<uint64_t>::max(),max_begin=0;
+                size_t count=0;
+                do {
+                    min_end=std::min(min_end,h[pos].end);
+                    max_begin=std::max(max_begin,h[pos].begin);
+                    ++pos; ++count;
+                }while(pos<h.size() && h[pos].key==key && h[pos].value==value && h[pos].write==write);
+                if((write && count!=1) || prior_begin>min_end) throw std::runtime_error("history: real-time order violated");
+                prior_begin=std::max(prior_begin,max_begin);
+            }
+            if(last_write!=expected_by_key[key]) throw std::runtime_error("history: final version mismatch");
+        }
+    }
     std::sort(samples.begin(),samples.end());
     const double seconds=std::chrono::duration<double>(end-start).count();
-    std::cout<<mode<<','<<transport<<','<<workers<<','<<clients<<','<<server_threads+clients<<','<<keys<<','<<ops<<','<<workload<<','<<seed<<','<<write_pct<<','<<pin<<','<<stripe_count<<','<<sample_every<<','<<double(clients*ops)/seconds<<','<<percentile(samples,500)<<','<<percentile(samples,950)<<','<<percentile(samples,990)<<','<<percentile(samples,999)<<','<<samples.size()<<','<<double(cpu_end-cpu_start)/double(clients*ops)<<','<<actual<<'\\n';
+    std::cout<<mode<<','<<transport<<','<<workers<<','<<clients<<','<<server_threads+clients<<','<<keys<<','<<ops<<','<<workload<<','<<seed<<','<<write_pct<<','<<pin<<','<<stripe_count<<','<<sample_every<<','<<verify<<','<<double(clients*ops)/seconds<<','<<percentile(samples,500)<<','<<percentile(samples,950)<<','<<percentile(samples,990)<<','<<percentile(samples,999)<<','<<samples.size()<<','<<double(cpu_end-cpu_start)/double(clients*ops)<<','<<actual<<'\n';
     return 0;
 } catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
