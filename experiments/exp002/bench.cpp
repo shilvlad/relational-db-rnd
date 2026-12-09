@@ -102,7 +102,7 @@ template<Sz N>void correctness(){
     U horizon=6;
     for(Sz i=0;i<256;++i){
         step(rng()%3,rng()%N,rng());
-        if(i%13==0){horizon=oracle.size()-1-std::min<Sz>(oracle.size()-1,7);f.gc(horizon);u.gc(horizon);}
+        if(i%13==0){horizon=std::max<U>(horizon,oracle.size()-1-std::min<Sz>(oracle.size()-1,7));f.gc(horizon);u.gc(horizon);}
         verify(horizon);
     }
 }
