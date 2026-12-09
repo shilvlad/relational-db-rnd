@@ -1,0 +1,27 @@
+name: R&D CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exp001-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 experiments/exp001/run.py --workers 1,2 --trials 1 --ops 4096 --out results/ci-smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exp001-smoke
+          path: |
+            results/ci-smoke/*.csv
+            results/ci-smoke/environment.json
+  rust-storage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test --manifest-path storage-prototype/Cargo.toml

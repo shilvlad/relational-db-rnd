@@ -1,0 +1,9 @@
+**/target/
+**/__pycache__/
+**/bench
+.DS_Store
+/results/*
+!/results/exp001-container/
+!/results/exp001-container/*.csv
+!/results/exp001-container/*.json
+!/results/exp001-container/README.md
