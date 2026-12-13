@@ -185,7 +185,7 @@ void queries(){
         a.execute("INSERT INTO sales VALUES (6, 2, 10, 'f');");
         a.execute("COMMIT;");
         auto grouped="SELECT bucket, COUNT(*) AS n, COUNT(amount) AS known, SUM(amount) AS total, AVG(amount) AS mean, MIN(amount) AS lo, MAX(amount) AS hi FROM sales GROUP BY bucket ORDER BY bucket ASC NULLS LAST;";
-        auto expected=std::string("bucket\tn\tknown\ttotal\tmean\tlo\thi\n1\t2\t2\t40\t20.000000\t10\t30\n2\t3\t2\t21\t10.500000\t10\t11\nNULL\t1\t1\t-5\t-5\t-5\t-5\n(3 rows)");
+        auto expected=std::string("bucket\tn\tknown\ttotal\tmean\tlo\thi\n1\t2\t2\t40\t20.000000\t10\t30\n2\t3\t2\t21\t10.500000\t10\t11\nNULL\t1\t1\t-5\t-5.000000\t-5\t-5\n(3 rows)");
         check(a.execute(grouped)==expected,"grouped numeric aggregates");
         check(a.execute("SELECT COUNT(*), COUNT(amount), SUM(amount), AVG(amount), MIN(amount), MAX(amount) FROM sales WHERE id = 999;")=="count\tcount\tsum\tavg\tmin\tmax\n0\t0\tNULL\tNULL\tNULL\tNULL\n(1 rows)","empty aggregate");
         check(a.execute("SELECT bucket, COUNT(*) FROM sales WHERE id = 999 GROUP BY bucket;")=="bucket\tcount\n(0 rows)","empty groups");
@@ -194,7 +194,7 @@ void queries(){
         check(a.execute("SELECT id FROM sales LIMIT 0;")=="id\n(0 rows)","zero limit");
         check(a.execute("SELECT id FROM sales OFFSET 100;")=="id\n(0 rows)","large offset");
         check(a.execute("SELECT MIN(note), MAX(note) FROM sales;")=="min\tmax\n'a'\t'f'\n(1 rows)","text extrema");
-        check(a.execute("SELECT bucket, AVG(amount) AS m FROM sales GROUP BY bucket ORDER BY m DESC NULLS LAST;")=="bucket\tm\n1\t20.000000\n2\t10.500000\nNULL\t-5\n(3 rows)","rational sort");
+        check(a.execute("SELECT bucket, AVG(amount) AS m FROM sales GROUP BY bucket ORDER BY m DESC NULLS LAST;")=="bucket\tm\n1\t20.000000\n2\t10.500000\nNULL\t-5.000000\n(3 rows)","rational sort");
         fails([&]{a.execute("SELECT id, SUM(amount) FROM sales;");});
         fails([&]{a.execute("SELECT SUM(note) FROM sales;");});
         fails([&]{a.execute("SELECT id FROM sales LIMIT -1;");});
