@@ -14,6 +14,7 @@
 #include <vector>
 #include <algorithm>
 #include <mutex>
+#include <sys/resource.h>
 using U=uint64_t;
 using I=int64_t;
 using Clock=std::chrono::steady_clock;
@@ -65,15 +66,15 @@ struct Sample{U ns;bool write,ok;};
 struct Worker{std::unique_ptr<Client> client;std::vector<Op> trace;std::vector<Sample> samples;std::vector<I> deltas;};
 int main(int argc,char** argv)try{
     check(argc==12,"engine dir schema clients ops keys hot write_pct seed batch delay_us");
-    std::string mode=argv[1],schema=argv[3];bool rdb=mode=="rdb";check(rdb||mode=="pg","engine");
+    std::string mode=argv[1],schema=argv[3];bool is_rdb=mode=="rdb";check(is_rdb||mode=="pg","engine");
     check(schema.starts_with("rdb_conc_")&&std::all_of(schema.begin(),schema.end(),[](char c){return (c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_';}),"schema");
     U clients=std::stoull(argv[4]),ops=std::stoull(argv[5]),keys=std::stoull(argv[6]),hot=std::stoull(argv[7]),wp=std::stoull(argv[8]),seed=std::stoull(argv[9]),batch=std::stoull(argv[10]),delay=std::stoull(argv[11]);
     check(clients>=1&&clients<=64&&ops>=16&&ops<=100000&&keys>=2&&keys<=16384&&keys%2==0&&hot<=100&&wp<=100&&batch>=1&&batch<=1024&&delay<=1000000,"bounds");
-    std::unique_ptr<rdb::Engine> engine;if(rdb)engine=std::make_unique<rdb::Engine>(argv[2],rdb::Options{batch,delay,256});
+    std::unique_ptr<rdb::Engine> engine;if(is_rdb)engine=std::make_unique<rdb::Engine>(argv[2],rdb::Options{batch,delay,256});
     Client admin(engine.get(),schema);
     admin.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL);");
     for(U k=0;k<keys;k++){if(k%128==0)admin.exec("BEGIN;");admin.exec("INSERT INTO accounts VALUES ("+std::to_string(k)+", "+std::to_string(initial)+");");if(k%128==127||k+1==keys)admin.exec("COMMIT;");}
-    if(!rdb)admin.exec("ANALYZE;");
+    if(!is_rdb)admin.exec("ANALYZE;");
     std::vector<Worker> workers(clients);
     for(U i=0;i<clients;++i){
         auto& w=workers[i];w.client=std::make_unique<Client>(engine.get(),schema);w.deltas.resize(keys);w.samples.reserve(ops);
@@ -82,7 +83,10 @@ int main(int argc,char** argv)try{
         // Same untimed warmup; no modifications.
         w.client->exec("BEGIN;");check(w.client->read(0)==initial,"warmup");w.client->exec("COMMIT;");
     }
-    rdb::Metrics before{};if(rdb)before=engine->metrics();
+    rdb::Metrics before{};if(is_rdb)before=engine->metrics();
+    struct rusage usage_before{},usage_after{};check(getrusage(RUSAGE_SELF,&usage_before)==0,"getrusage");
+    auto wal_pos=[&](){auto s=admin.exec("SELECT pg_current_wal_insert_lsn();",true);auto slash=s.find('/');check(slash!=std::string::npos,"WAL LSN format");return (std::stoull(s.substr(0,slash),nullptr,16)<<32)+std::stoull(s.substr(slash+1),nullptr,16);};
+    U pg_before=is_rdb?0:wal_pos();
     auto start=Clock::now();
     std::barrier gate(static_cast<std::ptrdiff_t>(clients+1),[&]() noexcept{start=Clock::now();});
     std::atomic<bool> failed=false;std::mutex errors;std::string error;
@@ -112,19 +116,24 @@ int main(int argc,char** argv)try{
     gate.arrive_and_wait();for(auto& t:threads)t.join();
     U wall=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
     check(!failed,error.c_str());
-    rdb::Metrics after{};if(rdb)after=engine->metrics();
+    check(getrusage(RUSAGE_SELF,&usage_after)==0,"getrusage");
+    U pg_after=is_rdb?0:wal_pos();
+    auto micros=[](const timeval& t){return I(t.tv_sec)*1000000+I(t.tv_usec);};
+    I cpu=micros(usage_after.ru_utime)+micros(usage_after.ru_stime)-micros(usage_before.ru_utime)-micros(usage_before.ru_stime);
+    rdb::Metrics after{};if(is_rdb)after=engine->metrics();
     U successful_writes=0;
     for(const auto& w:workers){check(w.samples.size()==ops,"sample count");for(auto s:w.samples)successful_writes+=s.write&&s.ok;}
     for(U k=0;k<keys;++k){I expected=initial;for(auto& w:workers)expected+=w.deltas[k];check(admin.read(k)==expected,"final committed delta oracle");}
     // Reopen the RDB only after destroying all session handles.
     std::vector<I> expected(keys,initial);for(U k=0;k<keys;++k)for(auto& w:workers)expected[k]+=w.deltas[k];
-    if(rdb){
-        for(auto& w:workers)w.client.reset();admin.r.reset();engine.reset();
+    if(is_rdb){
+        for(auto& w:workers){w.client.reset();}
+        admin.r.reset();engine.reset();
         rdb::Engine restored(argv[2]);Client c(&restored,schema);
         for(U k=0;k<keys;++k)check(c.read(k)==expected[k],"restart oracle");
         check(after.wal_bytes>=before.wal_bytes&&after.wal_syncs>=before.wal_syncs&&after.wal_syncs-before.wal_syncs<=successful_writes,"WAL counts");
     }
-    std::cout<<"META,"<<wall<<','<<after.wal_bytes-before.wal_bytes<<','<<after.wal_syncs-before.wal_syncs<<','<<after.checkpoint_bytes-before.checkpoint_bytes<<','<<after.checkpoints-before.checkpoints<<'\n';
+    std::cout<<"META,"<<wall<<','<<after.wal_bytes-before.wal_bytes<<','<<after.wal_syncs-before.wal_syncs<<','<<after.checkpoint_bytes-before.checkpoint_bytes<<','<<after.checkpoints-before.checkpoints<<','<<pg_after-pg_before<<','<<cpu<<','<<usage_after.ru_maxrss<<'\n';
     for(U i=0;i<clients;++i)for(U j=0;j<ops;++j){auto s=workers[i].samples[j];std::cout<<i<<','<<j<<','<<s.ns<<','<<s.write<<','<<s.ok<<'\n';}
     return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
