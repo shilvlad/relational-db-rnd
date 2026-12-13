@@ -108,6 +108,69 @@ void typed(){
         auto t=e.begin();check(t.read_blob("binary")==std::string("a\0b",3),"binary restart");
     }
 }
+void indexes(){
+    Temp d;
+    {
+        Engine e(d.path,{8,50,2});Session a(e),b(e);
+        a.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, score INTEGER, active BOOLEAN, note TEXT);");
+        a.execute("INSERT INTO t VALUES (1, 7, true, 'a');");
+        a.execute("INSERT INTO t VALUES (2, 7, false, 'b');");
+        a.execute("INSERT INTO t VALUES (3, NULL, NULL, 'c');");
+        const auto query="SELECT id FROM t WHERE score = 7;";
+        auto expected=a.execute(query);
+        check(expected=="id\n1\n2\n(2 rows)"&&a.execute("EXPLAIN SELECT id FROM t WHERE score = 7;")=="Full Scan","scan baseline");
+        // DDL snapshot predates a new row; range guard must reject creation.
+        a.execute("BEGIN;");a.execute("CREATE INDEX scores ON t (score);");
+        check(a.execute(query)==expected,"own index visible");
+        b.execute("INSERT INTO t VALUES (4, 7, true, 'd');");
+        fails([&]{a.execute("COMMIT;");});
+        check(a.execute("EXPLAIN SELECT * FROM t WHERE score = 7;")=="Full Scan","failed DDL invisible");
+        // DML planned against old catalog must abort after index publication.
+        b.execute("BEGIN;");b.execute("INSERT INTO t VALUES (5, 7, true, 'e');");
+        auto before=a.execute(query);
+        a.execute("CREATE INDEX scores ON t (score);");
+        fails([&]{b.execute("COMMIT;");});
+        check(a.execute(query)==before,"index build and stale DML conflict");
+        check(a.execute("EXPLAIN SELECT * FROM t WHERE score = 7;")=="Index Scan using scores","secondary plan");
+        check(a.execute("EXPLAIN SELECT * FROM t WHERE score = 7 AND id = 1;")=="Primary Key Lookup","primary plan");
+        check(a.execute("SELECT id FROM t WHERE score IS NULL;")=="id\n3\n(1 rows)","indexed null");
+        check(a.execute("SELECT id FROM t WHERE score = NULL;")=="id\n(0 rows)","null comparison");
+        check(a.execute("SELECT id FROM t WHERE score >= 7 AND active = true;")=="id\n1\n4\n(2 rows)","range and conjunction");
+        check(a.execute("SELECT id FROM t WHERE note <> 'a';")=="id\n2\n3\n4\n(3 rows)","text comparison");
+        a.execute("CREATE INDEX flags ON t (active);");
+        fails([&]{a.execute("CREATE INDEX notes ON t (note);");});
+        fails([&]{a.execute("CREATE INDEX scores ON t (active);");});
+        check(a.execute("SHOW INDEXES FROM t;").find("flags\tactive")!=std::string::npos,"index catalog");
+        b.execute("BEGIN;");auto old=b.execute(query);
+        a.execute("BEGIN;");check(a.execute("UPDATE t SET score = 8, active = false WHERE score = 7 AND active = true;")=="UPDATE 2","multirow update");
+        check(a.execute(query)=="id\n2\n(1 rows)","own index maintenance");
+        a.execute("ROLLBACK;");check(a.execute(query)==before,"index rollback");
+        check(a.execute("UPDATE t SET score = 8, active = false WHERE score = 7 AND active = true;")=="UPDATE 2","commit update");
+        check(b.execute(query)==old,"old index snapshot");b.execute("ROLLBACK;");
+        check(a.execute("DELETE FROM t WHERE active = false AND score >= 8;")=="DELETE 2","indexed delete");
+        a.execute("INSERT INTO t VALUES (1, 9, true, 'reinsert');");
+        check(a.execute("SELECT id FROM t WHERE active = true;")=="id\n1\n(1 rows)","reinsert index");
+        // Create index after own changes, then modify the indexed row in same tx.
+        a.execute("BEGIN;");a.execute("CREATE TABLE z (id INTEGER PRIMARY KEY, v INTEGER);");
+        a.execute("INSERT INTO z VALUES (1, 2);");a.execute("CREATE INDEX z_v ON z (v);");
+        a.execute("UPDATE z SET v = 3 WHERE id = 1;");a.execute("COMMIT;");
+        check(a.execute("SELECT id FROM z WHERE v = 3;")=="id\n1\n(1 rows)","own DDL and DML");
+        // DDL started before a delete must also fail, even though row is absent.
+        a.execute("CREATE TABLE q (id INTEGER PRIMARY KEY, v INTEGER);");
+        a.execute("INSERT INTO q VALUES (1, 1);");a.execute("BEGIN;");a.execute("CREATE INDEX q_v ON q (v);");
+        b.execute("DELETE FROM q WHERE id = 1;");fails([&]{a.execute("COMMIT;");});
+        a.execute("CREATE INDEX q_v ON q (v);");
+        check(a.execute("SELECT * FROM q WHERE v = 1;")=="id\tv\n(0 rows)","empty index");
+    }
+    {
+        Engine e(d.path);Session s(e);
+        check(s.execute("SELECT id FROM t WHERE score = 7;")=="id\n2\n(1 rows)","recovered index");
+        check(s.execute("SELECT id FROM t WHERE score = 9;")=="id\n1\n(1 rows)","recovered reinsert");
+        check(s.execute("SELECT id FROM t WHERE active IS NULL;")=="id\n3\n(1 rows)","recovered null index");
+        check(s.execute("SELECT id FROM z WHERE v = 2;")=="id\n(0 rows)","recovered removed index");
+        check(s.execute("SELECT id FROM z WHERE v = 3;")=="id\n1\n(1 rows)","recovered own DDL");
+    }
+}
 void concurrent(){
     Temp d;std::vector<std::vector<unsigned>> totals(4,std::vector<unsigned>(16));
     {
@@ -132,4 +195,4 @@ void concurrent(){
     {Engine e(d.path);auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"concurrent replay");}}
 }
 }
-int main(){try{dynamic_keys();sql();typed();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{dynamic_keys();sql();typed();indexes();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

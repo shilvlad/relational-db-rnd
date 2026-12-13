@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <set>
 namespace rdb {
 using Value=std::int64_t;
 using Lsn=std::uint64_t;
@@ -24,6 +25,7 @@ public:
         Lsn timestamp;
         bool open=true;
         BlobWrites writes;
+        std::set<std::string> guards,prefix_guards;
         Transaction(std::shared_ptr<Impl>,Lsn);
         void ensure()const;
         void close();
@@ -39,6 +41,10 @@ public:
         std::optional<Blob> read_blob(const std::string&)const;
         BlobWrites scan_blob(const std::string&)const;
         void write_blob(const std::string&,Blob);
+        // Opt-in commit validation for DDL/catalog synchronization.
+        void watch_key(const std::string&);
+        void watch_prefix(const std::string&);
+        void apply_blob(BlobWrites);
         void erase(const std::string&);
         Commit commit();
         void rollback();

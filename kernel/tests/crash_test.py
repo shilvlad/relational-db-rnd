@@ -83,6 +83,31 @@ def main(binary):
             assert ("1\t10" in p.stdout)==(vals==old)
             assert ("2\t20" in p.stdout)==(vals==new)
             assert decode(d/"data.rdb")== (lsn+1,vals|{b"r:t:4":row(4,40,b"restart",True)},0)
+        # Repeat all crash boundaries with a real secondary index. The decoder
+        # independently checks exact index keys, including deletes and inserts.
+        for stage in stages:
+            d=root/("index-"+stage);d.mkdir()
+            p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT, note TEXT, enabled BOOLEAN);\nINSERT INTO t VALUES (1, 10, 'old', true);\nCREATE INDEX tv ON t (value);\n")
+            assert p.returncode==0,p.stdout+p.stderr
+            lsn,before,tail=decode(d/"data.rdb")
+            assert lsn==3 and tail==0 and before[b"n:tv"]==b"t"
+            assert {k:v for k,v in before.items() if k.startswith(b"x:")}=={b"x:tv:i10:1":b""}
+            kill(binary,d,stage)
+            lsn,vals,tail=decode(d/"data.rdb")
+            committed=stage not in ("before-wal","partial-wal")
+            assert lsn==(4 if committed else 3)
+            assert vals[b"c:t"]==before[b"c:t"] and vals[b"n:tv"]==b"t"
+            expected={b"x:tv:i20:2":b"",b"x:tv:i-30:3":b""} if committed else {b"x:tv:i10:1":b""}
+            assert {k:v for k,v in vals.items() if k.startswith(b"x:")}==expected
+            assert {k:v for k,v in vals.items() if k.startswith(b"r:")}==({k:v for k,v in new.items() if k.startswith(b"r:")} if committed else {b"r:t:1":old[b"r:t:1"]})
+            p=run(binary,d,"EXPLAIN SELECT id FROM t WHERE value = 20;\nSELECT id FROM t WHERE value = 20;\nINSERT INTO t VALUES (4, 40, 'restart', true);\nSELECT id FROM t WHERE value = 40;\n")
+            assert p.returncode==0,p.stdout+p.stderr
+            assert "Index Scan using tv" in p.stdout and ("id\n2\n(1 rows)" in p.stdout)==committed
+            assert "id\n4\n(1 rows)" in p.stdout
+            final_lsn,final,tail=decode(d/"data.rdb")
+            assert final_lsn==lsn+1 and tail==0
+            assert {k:v for k,v in final.items() if k.startswith(b"x:")}==expected|{b"x:tv:i40:4":b""}
+        print("PASS indexed SQL: 9 additional SIGKILL boundaries and independent index/row replay")
         d=root/"corrupt";d.mkdir()
         p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT, note TEXT, enabled BOOLEAN);\nINSERT INTO t VALUES (1, 10, 'old', true);\n",0)
         assert p.returncode==0
