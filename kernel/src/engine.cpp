@@ -1,5 +1,6 @@
 #include "rdb/engine.hpp"
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <bit>
 #include <cerrno>
@@ -112,6 +113,7 @@ struct Engine::Impl{
     std::map<U,Sz> active;
     U published=0,base=0;
     Sz live=0;
+    std::atomic<U> wal_bytes{0},wal_syncs{0},checkpoint_bytes{0},checkpoints{0};
     std::mutex qm;
     std::condition_variable work,ack;
     std::deque<Request*> queue;
@@ -141,6 +143,7 @@ struct Engine::Impl{
         if(inject)fault("checkpoint-renamed");
         sync_dir(dir);if(inject)fault("checkpoint-dir-synced");
         file=std::make_unique<FD>(::open(path.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC));base=ts;
+        if(inject){checkpoint_bytes.fetch_add(b.size(),std::memory_order_relaxed);checkpoints.fetch_add(1,std::memory_order_relaxed);}
     }
     void checkpoint(){
         BlobWrites w;U ts;
@@ -196,7 +199,7 @@ struct Engine::Impl{
             if(!accepted.empty()){
                 fault("before-wal");
                 if(const char* s=std::getenv("RDB_FAULT");s&&std::string(s)=="partial-wal"){write_all(file->fd,bytes.data(),17);fault("partial-wal");}
-                write_all(file->fd,bytes.data(),bytes.size());fault("wal-written");sync(file->fd);fault("wal-synced");
+                write_all(file->fd,bytes.data(),bytes.size());fault("wal-written");sync(file->fd);wal_bytes.fetch_add(bytes.size(),std::memory_order_relaxed);wal_syncs.fetch_add(1,std::memory_order_relaxed);fault("wal-synced");
                 {std::unique_lock l(state);for(auto* r:accepted)for(const auto& [k,v]:r->writes)rows[k].versions.push_back({r->lsn,v});published=next;live=next_live;}
                 fault("published");
             }
@@ -208,6 +211,7 @@ struct Engine::Impl{
 };
 Engine::Engine(const std::filesystem::path& d,Options o):p(std::make_shared<Impl>(d,o)){}
 Engine::~Engine()=default;
+Metrics Engine::metrics()const{return {p->wal_bytes.load(),p->wal_syncs.load(),p->checkpoint_bytes.load(),p->checkpoints.load()};}
 Engine::Transaction::Transaction(std::shared_ptr<Impl> owner,Lsn ts):p(std::move(owner)),timestamp(ts){}
 Engine::Transaction::~Transaction(){if(open)close();}
 void Engine::Transaction::ensure()const{check(open,"transaction closed");}
