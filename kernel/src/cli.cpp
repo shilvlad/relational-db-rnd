@@ -1,11 +1,18 @@
 #include "rdb/sql.hpp"
 #include <iostream>
+#include <charconv>
 #include <stdexcept>
 #include <string>
 int main(int argc,char** argv){
     try{
-        if(argc!=2){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY\n";return 2;}
-        rdb::Engine engine(argv[1]);rdb::Session session(engine);
+        if(argc!=2&&argc!=4){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N]\n";return 2;}
+        rdb::Options opts;
+        if(argc==4){
+            if(std::string(argv[2])!="--checkpoint-every")throw std::runtime_error("invalid option");
+            std::string n=argv[3];auto [end,ec]=std::from_chars(n.data(),n.data()+n.size(),opts.checkpoint_every);
+            if(ec!=std::errc{}||end!=n.data()+n.size())throw std::runtime_error("invalid checkpoint interval");
+        }
+        rdb::Engine engine(argv[1],opts);rdb::Session session(engine);
         bool failed=false;std::string line;
         while(std::getline(std::cin,line)){
             if(line.find_first_not_of(" \t\r\n")==std::string::npos)continue;
