@@ -171,6 +171,61 @@ void indexes(){
         check(s.execute("SELECT id FROM z WHERE v = 3;")=="id\n1\n(1 rows)","recovered own DDL");
     }
 }
+void queries(){
+    Temp d;
+    {
+        Engine e(d.path,{8,50,8});Session a(e),b(e);
+        a.execute("CREATE TABLE sales (id BIGINT PRIMARY KEY, bucket INTEGER, amount BIGINT, note TEXT);");
+        a.execute("BEGIN;");
+        a.execute("INSERT INTO sales VALUES (1, 1, 10, 'a');");
+        a.execute("INSERT INTO sales VALUES (2, 1, 30, 'b');");
+        a.execute("INSERT INTO sales VALUES (3, 2, NULL, 'c');");
+        a.execute("INSERT INTO sales VALUES (4, NULL, -5, 'd');");
+        a.execute("INSERT INTO sales VALUES (5, 2, 11, 'e');");
+        a.execute("INSERT INTO sales VALUES (6, 2, 10, 'f');");
+        a.execute("COMMIT;");
+        auto grouped="SELECT bucket, COUNT(*) AS n, COUNT(amount) AS known, SUM(amount) AS total, AVG(amount) AS mean, MIN(amount) AS lo, MAX(amount) AS hi FROM sales GROUP BY bucket ORDER BY bucket ASC NULLS LAST;";
+        auto expected=std::string("bucket\tn\tknown\ttotal\tmean\tlo\thi\n1\t2\t2\t40\t20.000000\t10\t30\n2\t3\t2\t21\t10.500000\t10\t11\nNULL\t1\t1\t-5\t-5\t-5\t-5\n(3 rows)");
+        check(a.execute(grouped)==expected,"grouped numeric aggregates");
+        check(a.execute("SELECT COUNT(*), COUNT(amount), SUM(amount), AVG(amount), MIN(amount), MAX(amount) FROM sales WHERE id = 999;")=="count\tcount\tsum\tavg\tmin\tmax\n0\t0\tNULL\tNULL\tNULL\tNULL\n(1 rows)","empty aggregate");
+        check(a.execute("SELECT bucket, COUNT(*) FROM sales WHERE id = 999 GROUP BY bucket;")=="bucket\tcount\n(0 rows)","empty groups");
+        check(a.execute("SELECT id, amount FROM sales ORDER BY amount DESC NULLS LAST, id DESC LIMIT 3 OFFSET 1;")=="id\tamount\n5\t11\n6\t10\n1\t10\n(3 rows)","sort and page");
+        check(a.execute("SELECT id, bucket FROM sales ORDER BY bucket DESC LIMIT 1;")=="id\tbucket\n4\tNULL\n(1 rows)","default DESC nulls first");
+        check(a.execute("SELECT id FROM sales LIMIT 0;")=="id\n(0 rows)","zero limit");
+        check(a.execute("SELECT id FROM sales OFFSET 100;")=="id\n(0 rows)","large offset");
+        check(a.execute("SELECT MIN(note), MAX(note) FROM sales;")=="min\tmax\n'a'\t'f'\n(1 rows)","text extrema");
+        check(a.execute("SELECT bucket, AVG(amount) AS m FROM sales GROUP BY bucket ORDER BY m DESC NULLS LAST;")=="bucket\tm\n1\t20.000000\n2\t10.500000\nNULL\t-5\n(3 rows)","rational sort");
+        fails([&]{a.execute("SELECT id, SUM(amount) FROM sales;");});
+        fails([&]{a.execute("SELECT SUM(note) FROM sales;");});
+        fails([&]{a.execute("SELECT id FROM sales LIMIT -1;");});
+        fails([&]{a.execute("SELECT id FROM sales ORDER BY amount;");});
+        fails([&]{a.execute("SELECT id AS x, bucket AS x FROM sales ORDER BY x;");});
+        auto query="SELECT COUNT(*), SUM(amount) FROM sales WHERE bucket = 2;";
+        auto before=a.execute(query);
+        auto full=a.execute("EXPLAIN ANALYZE SELECT COUNT(*), SUM(amount) FROM sales WHERE bucket = 2;");
+        check(full.find("Full Scan\nAggregate\nrows_visited=6\nindex_entries=0\nrows_matched=3")!=std::string::npos,"full metrics");
+        a.execute("CREATE INDEX sales_bucket ON sales (bucket);");
+        check(a.execute(query)==before,"index aggregate equality");
+        auto indexed=a.execute("EXPLAIN ANALYZE SELECT COUNT(*), SUM(amount) FROM sales WHERE bucket = 2;");
+        check(indexed.find("Index Scan using sales_bucket\nAggregate\nrows_visited=3\nindex_entries=3\nrows_matched=3\nrows_before_limit=1\nrows_returned=1")!=std::string::npos,"index metrics");
+        b.execute("BEGIN;");a.execute("UPDATE sales SET amount = 100 WHERE id = 5;");
+        check(b.execute(grouped)==expected,"aggregate old snapshot");b.execute("ROLLBACK;");
+        a.execute("BEGIN;");a.execute("UPDATE sales SET amount = -100 WHERE id = 5;");
+        check(a.execute(query)=="count\tsum\n3\t-90\n(1 rows)","aggregate local writes");a.execute("ROLLBACK;");
+        a.execute("CREATE TABLE wide (id BIGINT PRIMARY KEY, n BIGINT);");
+        a.execute("INSERT INTO wide VALUES (1, 9223372036854775807);");
+        a.execute("INSERT INTO wide VALUES (2, 9223372036854775807);");
+        check(a.execute("SELECT SUM(n), AVG(n) FROM wide;")=="sum\tavg\n18446744073709551614\t9223372036854775807.000000\n(1 rows)","wide exact sum");
+        a.execute("INSERT INTO wide VALUES (3, -9223372036854775808);");
+        check(a.execute("SELECT SUM(n), AVG(n) FROM wide;")=="sum\tavg\n9223372036854775806\t3074457345618258602.000000\n(1 rows)","wide mixed signs");
+        a.execute("CREATE TABLE fraction (id INTEGER PRIMARY KEY, n INTEGER);");
+        a.execute("INSERT INTO fraction VALUES (1, -1);");
+        a.execute("INSERT INTO fraction VALUES (2, 0);");
+        a.execute("INSERT INTO fraction VALUES (3, 0);");
+        check(a.execute("SELECT AVG(n) FROM fraction;")=="avg\n-0.333333\n(1 rows)","negative rational display");
+    }
+    {Engine e(d.path);Session s(e);check(s.execute("SELECT COUNT(*), SUM(amount) FROM sales WHERE bucket = 2;")=="count\tsum\n3\t110\n(1 rows)","aggregate restart");}
+}
 void concurrent(){
     Temp d;std::vector<std::vector<unsigned>> totals(4,std::vector<unsigned>(16));
     {
@@ -195,4 +250,4 @@ void concurrent(){
     {Engine e(d.path);auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"concurrent replay");}}
 }
 }
-int main(){try{dynamic_keys();sql();typed();indexes();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{dynamic_keys();sql();typed();indexes();queries();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
