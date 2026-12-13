@@ -225,6 +225,28 @@ BlobWrites Engine::Transaction::scan_blob(const std::string& prefix)const{
     for(auto i=writes.lower_bound(prefix);i!=writes.end()&&i->first.starts_with(prefix);++i){if(i->second)out[i->first]=i->second;else out.erase(i->first);}
     return out;
 }
+std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const std::string& lower,const std::string& upper,bool reverse,Sz limit)const{
+    ensure();std::vector<std::pair<std::string,Blob>> out;
+    if(lower>=upper||!limit)return out;
+    std::shared_lock l(p->state);
+    auto a=p->rows.lower_bound(lower),ae=p->rows.lower_bound(upper);
+    auto b=writes.lower_bound(lower),be=writes.lower_bound(upper);
+    auto collect=[&](auto i,auto end,auto j,auto last,auto less){
+        while(out.size()<limit&&(i!=end||j!=last)){
+            if(j==last||(i!=end&&less(i->first,j->first))){
+                if(auto v=i->second.read(timestamp))out.emplace_back(i->first,std::move(*v));
+                ++i;
+            }else{
+                if(i!=end&&i->first==j->first)++i;
+                if(j->second)out.emplace_back(j->first,*j->second);
+                ++j;
+            }
+        }
+    };
+    if(reverse)collect(std::make_reverse_iterator(ae),std::make_reverse_iterator(a),std::make_reverse_iterator(be),std::make_reverse_iterator(b),std::greater<std::string>{});
+    else collect(a,ae,b,be,std::less<std::string>{});
+    return out;
+}
 void Engine::Transaction::write_blob(const std::string& k,Blob v){check(v.size()<=max_blob_bytes,"value too large");ensure();key_check(k);check(writes.contains(k)||writes.size()<max_keys,"write set limit");writes[k]=std::move(v);}
 namespace {
 Blob scalar_encode(Value v){Blob b(8,'\0');U bits=std::bit_cast<U>(v);for(Sz i=0;i<8;++i)b[i]=static_cast<char>(bits>>(8*i));return b;}

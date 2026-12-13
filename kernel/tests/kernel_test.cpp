@@ -1,5 +1,6 @@
 #include "rdb/sql.hpp"
 #include <atomic>
+#include <array>
 #include <barrier>
 #include <filesystem>
 #include <iostream>
@@ -226,6 +227,79 @@ void queries(){
     }
     {Engine e(d.path);Session s(e);check(s.execute("SELECT COUNT(*), SUM(amount) FROM sales WHERE bucket = 2;")=="count\tsum\n3\t110\n(1 rows)","aggregate restart");}
 }
+void legacy_indexes(){
+    Temp d;
+    {
+        Engine e(d.path);auto t=e.begin();
+        Blob descriptor;
+        for(unsigned char c:std::array<unsigned char,16>{2,2,2,'i','d',1,3,0,1,'v',1,0,3,'o','l','d'})descriptor+=static_cast<char>(c);
+        auto row=[](Value id,Value v){Blob b(1,'\1');for(auto x:{id,v}){b+='\1';for(unsigned i=0;i<8;++i)b+=static_cast<char>(static_cast<std::uint64_t>(x)>>(8*i));}return b;};
+        t.write_blob("c:legacy",descriptor);t.write_blob("n:old","legacy");
+        t.write_blob("r:legacy:1",row(1,7));t.write_blob("x:old:i7:1",{});check(t.commit().ok,"legacy fixture");
+    }
+    {
+        Engine e(d.path);Session s(e);
+        check(s.execute("SELECT id FROM legacy WHERE v = 7;")=="id\n1\n(1 rows)","legacy index read");
+        s.execute("CREATE INDEX fresh ON legacy (v);");
+        s.execute("UPDATE legacy SET v = -3 WHERE id = 1;");
+        auto t=e.begin();check(!t.read_blob("x:old:i7:1")&&t.read_blob("x:old:i-3:1").has_value(),"legacy maintenance");
+        check(s.execute("SELECT id FROM legacy WHERE v < 0;")=="id\n1\n(1 rows)","new index on legacy table");
+    }
+}
+void ordered_indexes(){
+    Temp d;
+    {
+        Engine e(d.path,{8,50,8});Session a(e),b(e);
+        a.execute("CREATE TABLE nums (id BIGINT PRIMARY KEY, bucket INTEGER, n BIGINT, flag BOOLEAN);");
+        a.execute("BEGIN;");
+        a.execute("INSERT INTO nums VALUES (-9223372036854775808, 1, -9223372036854775808, true);");
+        a.execute("INSERT INTO nums VALUES (9223372036854775807, 1, 9223372036854775807, true);");
+        for(int i=-100;i<=100;++i)a.execute("INSERT INTO nums VALUES ("+std::to_string(i)+", "+std::to_string(i%3)+", "+std::to_string(i)+", "+(i%2?"true":"false")+");");
+        a.execute("INSERT INTO nums VALUES (1000, 1, NULL, NULL);");
+        a.execute("COMMIT;");
+        std::vector<std::string> queries={
+            "SELECT id, n FROM nums WHERE bucket = 1 AND n >= -30 AND n <= 30 ORDER BY n, id;",
+            "SELECT id, n FROM nums WHERE bucket = 1 AND n > -30 AND n < 30 ORDER BY n DESC, id DESC LIMIT 5 OFFSET 2;",
+            "SELECT id, n FROM nums WHERE bucket = 1 AND n >= -9223372036854775808 ORDER BY n, id LIMIT 2;",
+            "SELECT id, n FROM nums WHERE bucket = 1 AND n <= 9223372036854775807 ORDER BY n DESC, id DESC LIMIT 2;",
+            "SELECT id, n FROM nums WHERE bucket = 1 AND n > 9223372036854775807;",
+            "SELECT id, n FROM nums WHERE bucket = 1 AND n < -9223372036854775808;",
+            "SELECT id, n FROM nums WHERE bucket = 1 AND n IS NULL;",
+            "SELECT id, n FROM nums WHERE bucket = 1 AND n IS NOT NULL;",
+            "SELECT id, n FROM nums WHERE bucket = 1 AND n >= 20 AND n < 10;",
+            "SELECT id, n FROM nums WHERE bucket = 1 AND n = 4 AND n = 7;",
+            "SELECT id, n FROM nums WHERE bucket = 1 AND n = NULL ORDER BY n;",
+            "SELECT id, n FROM nums WHERE bucket = 1 ORDER BY n DESC NULLS LAST, id DESC LIMIT 5;",
+            "SELECT id, n FROM nums WHERE n >= 80 ORDER BY n, id;",
+            "SELECT id, n FROM nums WHERE bucket = 1 ORDER BY n, id LIMIT 0;",
+            "SELECT id, n FROM nums WHERE bucket = 1 AND flag = true ORDER BY n, id LIMIT 3 OFFSET 2;",
+            "SELECT bucket, COUNT(*), SUM(n) FROM nums WHERE bucket = 1 GROUP BY bucket;"
+        };
+        std::vector<std::string> expected;for(const auto& q:queries)expected.push_back(a.execute(q));
+        a.execute("CREATE INDEX bucket_n ON nums (bucket, n);");
+        a.execute("CREATE INDEX num_n ON nums (n);");
+        for(std::size_t i=0;i<queries.size();++i)check(a.execute(queries[i])==expected[i],"ordered index differential");
+        check(a.execute("EXPLAIN SELECT id FROM nums WHERE bucket = 1 AND n >= 20;")=="Index Range Scan using bucket_n","composite range");
+        auto stats=a.execute("EXPLAIN ANALYZE SELECT id, n FROM nums WHERE bucket = 1 ORDER BY n, id LIMIT 3 OFFSET 2;");
+        check(stats.find("Index Order ASC")!=std::string::npos&&stats.find("rows_visited=5\nindex_entries=5\nrows_matched=5")!=std::string::npos&&stats.find("rows_returned=3")!=std::string::npos&&stats.find("limit_pushdown=true")!=std::string::npos,"bounded ascending scan");
+        stats=a.execute("EXPLAIN ANALYZE SELECT id, n FROM nums WHERE bucket = 1 ORDER BY n DESC, id DESC LIMIT 2;");
+        check(stats.find("Index Order DESC")!=std::string::npos&&stats.find("rows_visited=2")!=std::string::npos,"bounded descending scan");
+        check(a.execute("EXPLAIN SELECT id,n FROM nums WHERE bucket = 1 ORDER BY n DESC NULLS LAST;").find("\nSort")!=std::string::npos,"incompatible null order fallback");
+        b.execute("BEGIN;");auto old=b.execute(queries[0]);
+        a.execute("BEGIN;");a.execute("UPDATE nums SET n = 25 WHERE id = 1;");a.execute("DELETE FROM nums WHERE id = 4;");
+        a.execute("INSERT INTO nums VALUES (999, 1, 25, true);");
+        auto own=a.execute("SELECT id,n FROM nums WHERE bucket = 1 AND n = 25 ORDER BY id;");
+        check(own=="id\tn\n1\t25\n25\t25\n999\t25\n(3 rows)","local writes merge");
+        a.execute("COMMIT;");check(b.execute(queries[0])==old,"ordered historical snapshot");b.execute("ROLLBACK;");
+        fails([&]{a.execute("CREATE INDEX bad ON nums (bucket,bucket);");});
+        fails([&]{a.execute("CREATE INDEX bad ON nums (id);");});
+    }
+    {
+        Engine e(d.path);Session s(e);
+        check(s.execute("SELECT id,n FROM nums WHERE bucket = 1 AND n = 25 ORDER BY id;")=="id\tn\n1\t25\n25\t25\n999\t25\n(3 rows)","ordered index restart");
+        check(s.execute("SHOW INDEXES FROM nums;").find("bucket_n\tbucket,n")!=std::string::npos,"composite catalog");
+    }
+}
 void concurrent(){
     Temp d;std::vector<std::vector<unsigned>> totals(4,std::vector<unsigned>(16));
     {
@@ -250,4 +324,4 @@ void concurrent(){
     {Engine e(d.path);auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"concurrent replay");}}
 }
 }
-int main(){try{dynamic_keys();sql();typed();indexes();queries();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{dynamic_keys();sql();typed();indexes();queries();legacy_indexes();ordered_indexes();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

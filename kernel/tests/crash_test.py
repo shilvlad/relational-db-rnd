@@ -63,6 +63,8 @@ def main(binary):
         return (b"\x01\x01"+struct.pack("<q",id)+b"\x01"+struct.pack("<q",value)
                 +(b"\x00" if note is None else b"\x01"+struct.pack("<H",len(note))+note)
                 +(b"\x00" if enabled is None else bytes([1,enabled])))
+    def index_key(value,pk):
+        return b"y:tv:"+b"\x00"+struct.pack(">Q",value+(1<<63))+struct.pack(">Q",pk+(1<<63))
     old={b"c:t":schema,b"r:t:1":row(1,10,b"old",True)}
     new={b"c:t":schema,b"r:t:2":row(2,20,b"",False),b"r:t:3":row(3,-30,None,None)}
     with tempfile.TemporaryDirectory() as td:
@@ -91,14 +93,14 @@ def main(binary):
             assert p.returncode==0,p.stdout+p.stderr
             lsn,before,tail=decode(d/"data.rdb")
             assert lsn==3 and tail==0 and before[b"n:tv"]==b"t"
-            assert {k:v for k,v in before.items() if k.startswith(b"x:")}=={b"x:tv:i10:1":b""}
+            assert {k:v for k,v in before.items() if k.startswith(b"y:")}=={index_key(10,1):b""}
             kill(binary,d,stage)
             lsn,vals,tail=decode(d/"data.rdb")
             committed=stage not in ("before-wal","partial-wal")
             assert lsn==(4 if committed else 3)
             assert vals[b"c:t"]==before[b"c:t"] and vals[b"n:tv"]==b"t"
-            expected={b"x:tv:i20:2":b"",b"x:tv:i-30:3":b""} if committed else {b"x:tv:i10:1":b""}
-            assert {k:v for k,v in vals.items() if k.startswith(b"x:")}==expected
+            expected={index_key(20,2):b"",index_key(-30,3):b""} if committed else {index_key(10,1):b""}
+            assert {k:v for k,v in vals.items() if k.startswith(b"y:")}==expected
             assert {k:v for k,v in vals.items() if k.startswith(b"r:")}==({k:v for k,v in new.items() if k.startswith(b"r:")} if committed else {b"r:t:1":old[b"r:t:1"]})
             p=run(binary,d,"EXPLAIN SELECT id FROM t WHERE value = 20;\nSELECT id FROM t WHERE value = 20;\nINSERT INTO t VALUES (4, 40, 'restart', true);\nSELECT id FROM t WHERE value = 40;\n")
             assert p.returncode==0,p.stdout+p.stderr
@@ -106,7 +108,7 @@ def main(binary):
             assert "id\n4\n(1 rows)" in p.stdout
             final_lsn,final,tail=decode(d/"data.rdb")
             assert final_lsn==lsn+1 and tail==0
-            assert {k:v for k,v in final.items() if k.startswith(b"x:")}==expected|{b"x:tv:i40:4":b""}
+            assert {k:v for k,v in final.items() if k.startswith(b"y:")}==expected|{index_key(40,4):b""}
         print("PASS indexed SQL: 9 additional SIGKILL boundaries and independent index/row replay")
         d=root/"corrupt";d.mkdir()
         p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT, note TEXT, enabled BOOLEAN);\nINSERT INTO t VALUES (1, 10, 'old', true);\n",0)

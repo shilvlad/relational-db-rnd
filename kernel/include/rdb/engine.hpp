@@ -6,6 +6,8 @@
 #include <optional>
 #include <string>
 #include <set>
+#include <vector>
+#include <utility>
 namespace rdb {
 using Value=std::int64_t;
 using Lsn=std::uint64_t;
@@ -40,6 +42,8 @@ public:
         void write(const std::string&,Value);
         std::optional<Blob> read_blob(const std::string&)const;
         BlobWrites scan_blob(const std::string&)const;
+        // Half-open bytewise range; merge snapshot and local writes in key order.
+        std::vector<std::pair<std::string,Blob>> range_blob(const std::string& lower,const std::string& upper,bool reverse,std::size_t limit)const;
         void write_blob(const std::string&,Blob);
         // Opt-in commit validation for DDL/catalog synchronization.
         void watch_key(const std::string&);

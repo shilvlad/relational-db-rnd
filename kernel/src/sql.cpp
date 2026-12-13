@@ -52,8 +52,10 @@ enum class Type:unsigned char{bigint=1,integer=2,boolean=3,text=4};
 using Field=std::variant<std::monostate,Value,bool,std::string>;
 using Row=std::vector<Field>;
 struct Column{std::string name;Type type;bool pk=false,notnull=false;std::string index_name={};};
+struct OrderedIndex{std::string name;std::vector<std::size_t> cols;};
 struct Schema{
     std::vector<Column> columns;std::size_t pk=0;
+    std::vector<OrderedIndex> ordered;
     std::size_t index(const std::string& name)const{
         for(std::size_t i=0;i<columns.size();++i)if(columns[i].name==name)return i;
         throw std::runtime_error("unknown column "+name);
@@ -77,24 +79,39 @@ void validate_schema(Schema& s){
         if(c.pk){require(c.type==Type::bigint||c.type==Type::integer,"PRIMARY KEY must be INTEGER or BIGINT");c.notnull=true;s.pk=i;++pk;}
     }
     require(pk==1,"exactly one PRIMARY KEY required");
+    require(s.ordered.size()<=16,"ordered index count limit");
+    for(const auto& idx:s.ordered){
+        require(!idx.name.empty()&&idx.name.size()<=63&&alpha(idx.name[0])&&std::all_of(idx.name.begin(),idx.name.end(),[](char x){return alpha(x)||digit(x);})&&indexes.insert(idx.name).second,"invalid ordered index name");
+        require(!idx.cols.empty()&&idx.cols.size()<=4,"ordered index width");
+        std::set<std::size_t> seen;
+        for(auto c:idx.cols)require(c<s.columns.size()&&c!=s.pk&&s.columns[c].type!=Type::text&&seen.insert(c).second,"invalid ordered index column");
+    }
 }
 Blob encode_schema(const Schema& s){
     bool indexed=std::any_of(s.columns.begin(),s.columns.end(),[](const auto& c){return !c.index_name.empty();});
-    Blob b;append(b,indexed?2:1,1);append(b,s.columns.size(),1);
+    Blob b;append(b,!s.ordered.empty()?3:indexed?2:1,1);append(b,s.columns.size(),1);
     for(const auto& c:s.columns){
         append(b,c.name.size(),1);b+=c.name;append(b,static_cast<unsigned char>(c.type),1);append(b,(c.pk?1:0)|(c.notnull?2:0),1);
-        if(indexed){append(b,c.index_name.size(),1);b+=c.index_name;}
+        if(indexed||!s.ordered.empty()){append(b,c.index_name.size(),1);b+=c.index_name;}
+    }
+    if(!s.ordered.empty()){
+        append(b,s.ordered.size(),1);
+        for(const auto& idx:s.ordered){append(b,idx.name.size(),1);b+=idx.name;append(b,idx.cols.size(),1);for(auto c:idx.cols)append(b,c,1);}
     }
     require(b.size()<=max_blob_bytes,"schema too large");return b;
 }
 Schema decode_schema(const Blob& b){
-    Reader r{b};auto version=r.number(1);require(version==1||version==2,"schema format");auto count=r.number(1);require(count>=1&&count<=max_columns,"invalid schema count");
+    Reader r{b};auto version=r.number(1);require(version==1||version==2||version==3,"schema format");auto count=r.number(1);require(count>=1&&count<=max_columns,"invalid schema count");
     Schema s;for(std::size_t i=0;i<count;++i){
         auto n=r.number(1);auto name=r.str(n);auto type=static_cast<Type>(r.number(1));auto flags=r.number(1);
         require(flags<=3&&(!(flags&1)||(flags&2)),"schema flags");
         Column c{name,type,bool(flags&1),bool(flags&2)};
-        if(version==2)c.index_name=r.str(r.number(1));
+        if(version>=2)c.index_name=r.str(r.number(1));
         s.columns.push_back(std::move(c));
+    }
+    if(version==3){
+        auto n=r.number(1);require(n>=1&&n<=16,"ordered index count");
+        for(std::size_t i=0;i<n;++i){OrderedIndex idx;idx.name=r.str(r.number(1));auto width=r.number(1);require(width>=1&&width<=4,"ordered index width");for(std::size_t j=0;j<width;++j)idx.cols.push_back(r.number(1));s.ordered.push_back(std::move(idx));}
     }
     r.end();validate_schema(s);return s;
 }
@@ -187,6 +204,27 @@ std::string token(const Field& f){
 }
 std::string idx_prefix(const Column& c,const Field& f){return "x:"+c.index_name+":"+token(f)+":";}
 std::string idx_key(const Column& c,const Field& f,Value pk){return idx_prefix(c,f)+std::to_string(pk);}
+// Unsigned bytewise order equals signed numeric order after sign-bit flip.
+std::string ordered_int(Value v){
+    auto bits=std::bit_cast<std::uint64_t>(v)^(std::uint64_t(1)<<63);
+    std::string out;for(int i=7;i>=0;--i)out+=static_cast<char>(bits>>(i*8));return out;
+}
+Value decode_int(std::string_view b){
+    require(b.size()==8,"invalid ordered integer");std::uint64_t bits=0;for(unsigned char c:b)bits=(bits<<8)|c;return std::bit_cast<Value>(bits^(std::uint64_t(1)<<63));
+}
+std::string ordered_field(const Field& f){
+    if(is_null(f))return std::string(1,'\1')+std::string(8,'\0');
+    Value v=std::holds_alternative<bool>(f)?Value(std::get<bool>(f)):std::get<Value>(f);
+    return std::string(1,'\0')+ordered_int(v);
+}
+std::string successor(std::string s){
+    while(!s.empty()&&static_cast<unsigned char>(s.back())==255)s.pop_back();
+    require(!s.empty(),"no prefix successor");s.back()=static_cast<char>(static_cast<unsigned char>(s.back())+1);return s;
+}
+std::string ordered_prefix(const OrderedIndex& idx){return "y:"+idx.name+":";}
+std::string ordered_key(const OrderedIndex& idx,const Schema& s,const Row& row){
+    auto k=ordered_prefix(idx);for(auto c:idx.cols)k+=ordered_field(row[c]);return k+ordered_int(std::get<Value>(row[s.pk]));
+}
 void index_changes(BlobWrites& changes,const Schema& s,const Row* old,const Row* next){
     for(std::size_t i=0;i<s.columns.size();++i){
         const auto& c=s.columns[i];if(c.index_name.empty())continue;
@@ -194,15 +232,50 @@ void index_changes(BlobWrites& changes,const Schema& s,const Row* old,const Row*
         if(old)changes[idx_key(c,(*old)[i],std::get<Value>((*old)[s.pk]))]=std::nullopt;
         if(next)changes[idx_key(c,(*next)[i],std::get<Value>((*next)[s.pk]))]=Blob{};
     }
+    for(const auto& idx:s.ordered){
+        auto a=old?ordered_key(idx,s,*old):std::string{},b=next?ordered_key(idx,s,*next):std::string{};
+        if(a==b)continue;
+        if(old)changes[a]=std::nullopt;
+        if(next)changes[b]=Blob{};
+    }
 }
-enum class Access{full,primary,secondary,empty};
-struct Plan{Access access=Access::full;std::size_t filter=0;};
+enum class Access{full,primary,secondary,empty,ordered};
+struct Plan{
+    Access access=Access::full;std::size_t filter=0;
+    std::size_t index=0,equalities=0,score=0;
+    std::string lower={},upper={};
+    bool range=false;
+};
+Plan bounds(const Schema& s,const Predicates& filters,std::size_t i){
+    const auto& idx=s.ordered[i];Plan p;p.access=Access::ordered;p.index=i;
+    auto pr=ordered_prefix(idx);
+    for(auto c:idx.cols){
+        auto eq=std::find_if(filters.begin(),filters.end(),[&](const auto& f){return f.col==c&&(f.op=="="||f.op=="is null");});
+        if(eq!=filters.end()){pr+=ordered_field(eq->value);++p.equalities;p.score+=2;continue;}
+        p.lower=pr;p.upper=successor(pr);
+        for(const auto& f:filters)if(f.col==c&&(f.op=="<"||f.op=="<="||f.op==">"||f.op==">="||f.op=="is not null")){
+            if(!p.range){p.range=true;++p.score;}
+            p.upper=std::min(p.upper,pr+std::string(1,'\1'));
+            if(f.op=="is not null")continue;
+            auto edge=pr+ordered_field(f.value);
+            if(f.op==">")p.lower=std::max(p.lower,successor(edge));
+            if(f.op==">=")p.lower=std::max(p.lower,edge);
+            if(f.op=="<")p.upper=std::min(p.upper,edge);
+            if(f.op=="<=")p.upper=std::min(p.upper,successor(edge));
+        }
+        return p;
+    }
+    p.lower=pr;p.upper=successor(pr);return p;
+}
 Plan plan(const Schema& s,const Predicates& filters){
     for(std::size_t i=0;i<filters.size();++i){
         const auto& f=filters[i];
         if((f.op!="is null"&&f.op!="is not null"&&is_null(f.value))||(f.op=="is null"&&s.columns[f.col].notnull))return {Access::empty,i};
     }
     for(std::size_t i=0;i<filters.size();++i)if(filters[i].col==s.pk&&filters[i].op=="=")return {Access::primary,i};
+    Plan best;
+    for(std::size_t i=0;i<s.ordered.size();++i){auto candidate=bounds(s,filters,i);if(candidate.score>best.score)best=std::move(candidate);}
+    if(best.score)return best;
     for(std::size_t i=0;i<filters.size();++i){const auto& f=filters[i];if(!s.columns[f.col].index_name.empty()&&(f.op=="="||f.op=="is null"))return {Access::secondary,i};}
     return {};
 }
@@ -210,9 +283,28 @@ std::string explain(const Schema& s,const Predicates& filters,Plan p){
     if(p.access==Access::empty)return "Empty Result";
     if(p.access==Access::primary)return "Primary Key Lookup";
     if(p.access==Access::secondary)return "Index Scan using "+s.columns[filters[p.filter].col].index_name;
+    if(p.access==Access::ordered)return std::string(p.range?"Index Range Scan using ":"Index Scan using ")+s.ordered[p.index].name;
     return "Full Scan";
 }
 struct ScanStats{std::size_t visited=0,index_entries=0;};
+std::vector<std::pair<Value,Row>> ordered_rows(Engine::Transaction& tx,const std::string& t,const Schema& s,const Predicates& filters,const Plan& p,bool reverse,std::size_t limit,ScanStats* stats){
+    std::vector<std::pair<Value,Row>> out;
+    auto lower=p.lower,upper=p.upper;const auto& idx=s.ordered[p.index];
+    while(lower<upper&&out.size()<limit){
+        auto page=tx.range_blob(lower,upper,reverse,std::min<std::size_t>(64,limit-out.size()));
+        if(page.empty())break;
+        for(const auto& [ik,v]:page){
+            if(stats){++stats->visited;++stats->index_entries;}
+            require(v.empty()&&ik.size()==ordered_prefix(idx).size()+idx.cols.size()*9+8,"invalid ordered index entry");
+            auto id=decode_int(std::string_view(ik).substr(ik.size()-8));auto k=key(t,id);auto b=tx.read_blob(k);
+            require(b.has_value(),"dangling ordered index entry");auto row=stored_row(s,t,k,*b);
+            require(ordered_key(idx,s,row)==ik,"stale ordered index entry");
+            if(matches(row,filters))out.emplace_back(id,std::move(row));
+        }
+        if(reverse)upper=page.back().first;else lower=page.back().first+std::string(1,'\0');
+    }
+    return out;
+}
 std::map<Value,Row> select_rows(Engine::Transaction& tx,const std::string& t,const Schema& s,const Predicates& filters,Plan p,ScanStats* stats=nullptr){
     std::map<Value,Row> rows;
     auto visit=[&](const std::string& k,const Blob& b){
@@ -232,6 +324,8 @@ std::map<Value,Row> select_rows(Engine::Transaction& tx,const std::string& t,con
             auto row=stored_row(s,t,k,*b);require(row[f.col]==f.value,"stale index entry");
             if(matches(row,filters))rows.emplace(id,std::move(row));
         }
+    }else if(p.access==Access::ordered){
+        for(auto& [id,row]:ordered_rows(tx,t,s,filters,p,false,std::numeric_limits<std::size_t>::max(),stats))rows.emplace(id,std::move(row));
     }else if(p.access==Access::full){
         for(const auto& [k,b]:tx.scan_blob(prefix(t)))visit(k,*b);
     }
@@ -348,15 +442,45 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
     if(p.take("limit")){auto n=p.integer();require(n>=0,"negative LIMIT");limit=static_cast<std::size_t>(n);}
     if(p.take("offset")){auto n=p.integer();require(n>=0,"negative OFFSET");offset=static_cast<std::size_t>(n);}
     p.end();auto chosen=plan(s,filters);
+    bool index_order=false,reverse=false;
+    if(!grouped&&!sorts.empty()&&chosen.access!=Access::empty&&chosen.access!=Access::primary){
+        Plan best;bool found=false;
+        for(std::size_t i=0;i<s.ordered.size();++i){
+            auto candidate=bounds(s,filters,i);
+            const auto& idx=s.ordered[i];std::vector<std::size_t> order(idx.cols.begin()+candidate.equalities,idx.cols.end());order.push_back(s.pk);
+            bool desc=sorts.front().desc;
+            // All varying ordered fields must use the same direction. Nulls
+            // are physically last ascending and first descending.
+            std::size_t j=0;bool compatible=true;
+            for(const auto& sort:sorts){
+                auto col=proj[sort.col].col;
+                if(std::find(idx.cols.begin(),idx.cols.begin()+candidate.equalities,col)!=idx.cols.begin()+candidate.equalities)continue;
+                if(j>=order.size()||order[j++]!=col||sort.desc!=desc||(!s.columns[col].notnull&&sort.nulls_first!=desc)){compatible=false;break;}
+            }
+            if(compatible&&j>0&&(!found||candidate.score>best.score)){best=std::move(candidate);found=true;reverse=desc;}
+        }
+        if(found){chosen=std::move(best);index_order=true;}
+    }
     auto description=explain(s,filters,chosen);
     if(grouped)description+="\nAggregate";
-    if(!sorts.empty())description+="\nSort";
+    if(index_order)description+=reverse?"\nIndex Order DESC":"\nIndex Order ASC";
+    else if(!sorts.empty())description+="\nSort";
     if(limit!=std::numeric_limits<std::size_t>::max()||offset)description+="\nLimit/Offset";
     if(explaining&&!analyze)return description;
     auto start=std::chrono::steady_clock::now();ScanStats stats;
-    auto rows=select_rows(tx,t,s,filters,chosen,&stats);
+    std::map<Value,Row> rows;
     std::vector<Result> result;
-    if(!grouped){
+    std::size_t matched=0;
+    if(index_order){
+        auto cap=limit>std::numeric_limits<std::size_t>::max()-offset?std::numeric_limits<std::size_t>::max():limit+offset;
+        if(!limit)cap=0;
+        auto ordered=ordered_rows(tx,t,s,filters,chosen,reverse,cap,&stats);matched=ordered.size();
+        for(const auto& [pk,row]:ordered){(void)pk;Result r;for(const auto& x:proj)r.push_back({row[x.col],0,0});result.push_back(std::move(r));}
+    }else{
+        rows=select_rows(tx,t,s,filters,chosen,&stats);matched=rows.size();
+    }
+    if(index_order){}
+    else if(!grouped){
         for(const auto& [pk,row]:rows){(void)pk;Result r;for(const auto& x:proj)r.push_back({row[x.col],0,0});result.push_back(std::move(r));}
     }else{
         std::map<Row,std::vector<Acc>> states;
@@ -380,7 +504,7 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
             result.push_back(std::move(r));
         }
     }
-    if(!sorts.empty())std::stable_sort(result.begin(),result.end(),[&](const Result& a,const Result& b){
+    if(!index_order&&!sorts.empty())std::stable_sort(result.begin(),result.end(),[&](const Result& a,const Result& b){
         for(const auto& sort:sorts){
             const auto& x=a[sort.col];const auto& y=b[sort.col];
             bool nx=null_result(x),ny=null_result(y);
@@ -393,7 +517,7 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
     auto begin=std::min(offset,result.size());auto count=std::min(limit,result.size()-begin);
     if(analyze){
         auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
-        std::ostringstream o;o<<description<<"\nrows_visited="<<stats.visited<<"\nindex_entries="<<stats.index_entries<<"\nrows_matched="<<rows.size()<<"\nrows_before_limit="<<result.size()<<"\nrows_returned="<<count<<"\nexecution_ns="<<elapsed;return o.str();
+        std::ostringstream o;o<<description<<"\nrows_visited="<<stats.visited<<"\nindex_entries="<<stats.index_entries<<"\nrows_matched="<<matched<<"\nrows_before_limit="<<result.size()<<"\nrows_returned="<<count<<"\nexecution_ns="<<elapsed;if(index_order&&limit!=std::numeric_limits<std::size_t>::max())o<<"\nlimit_pushdown=true";return o.str();
     }
     std::ostringstream o;
     for(std::size_t i=0;i<proj.size();++i){if(i)o<<'\t';o<<proj[i].label;}o<<'\n';
@@ -403,14 +527,14 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
 std::string statement(Parser& p,Engine::Transaction& tx){
     if(p.take("create")&&p.take("index")){
         auto name=p.name();p.expect("on");auto t=p.name();auto s=schema(tx,t);
-        p.expect("(");auto i=s.index(p.name());p.expect(")");p.end();
-        auto& c=s.columns[i];require(!c.pk&&c.type!=Type::text&&c.index_name.empty(),"index requires unindexed non-PK INTEGER, BIGINT or BOOLEAN column");
-        require(!tx.read_blob("n:"+name),"index name already exists");
-        c.index_name=name;
+        p.expect("(");OrderedIndex idx{name,{}};
+        do{idx.cols.push_back(s.index(p.name()));}while(p.take(","));
+        p.expect(")");p.end();require(!tx.read_blob("n:"+name),"index name already exists");
+        s.ordered.push_back(idx);validate_schema(s);
         BlobWrites changes;changes[catalog(t)]=encode_schema(s);changes["n:"+name]=t;
-        tx.watch_prefix(prefix(t)); // Reject phantoms and row changes since the DDL snapshot.
+        tx.watch_prefix(prefix(t));
         for(const auto& [k,b]:tx.scan_blob(prefix(t))){
-            auto row=stored_row(s,t,k,*b);changes[idx_key(c,row[i],std::get<Value>(row[s.pk]))]=Blob{};
+            auto row=stored_row(s,t,k,*b);changes[ordered_key(idx,s,row)]=Blob{};
         }
         tx.apply_blob(std::move(changes));return "CREATE INDEX";
     }
@@ -454,7 +578,7 @@ std::string statement(Parser& p,Engine::Transaction& tx){
     if(p.take("select"))return execute_select(p,tx,explaining,analyze);
     require(!explaining,"EXPLAIN supports SELECT only");
     if(p.take("show")){
-        if(p.take("indexes")){p.expect("from");auto t=p.name();p.end();auto s=schema(tx,t);std::ostringstream o;o<<"index\tcolumn\n";for(const auto& c:s.columns)if(!c.index_name.empty())o<<c.index_name<<'\t'<<c.name<<'\n';return o.str();}
+        if(p.take("indexes")){p.expect("from");auto t=p.name();p.end();auto s=schema(tx,t);std::ostringstream o;o<<"index\tcolumn\n";for(const auto& c:s.columns)if(!c.index_name.empty())o<<c.index_name<<'\t'<<c.name<<'\n';for(const auto& idx:s.ordered){o<<idx.name<<'\t';for(std::size_t i=0;i<idx.cols.size();++i){if(i)o<<',';o<<s.columns[idx.cols[i]].name;}o<<'\n';}return o.str();}
         p.expect("tables");p.end();std::ostringstream o;o<<"table\n";auto names=tx.scan_blob("c:");
         for(const auto& [k,v]:names){(void)decode_schema(*v);o<<k.substr(2)<<'\n';}o<<"("<<names.size()<<" tables)";return o.str();
     }
