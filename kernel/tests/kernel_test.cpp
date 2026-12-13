@@ -1,5 +1,6 @@
 #include "rdb/sql.hpp"
 #include <atomic>
+#include <array>
 #include <barrier>
 #include <filesystem>
 #include <iostream>
@@ -226,6 +227,25 @@ void queries(){
     }
     {Engine e(d.path);Session s(e);check(s.execute("SELECT COUNT(*), SUM(amount) FROM sales WHERE bucket = 2;")=="count\tsum\n3\t110\n(1 rows)","aggregate restart");}
 }
+void legacy_indexes(){
+    Temp d;
+    {
+        Engine e(d.path);auto t=e.begin();
+        Blob descriptor;
+        for(unsigned char c:std::array<unsigned char,16>{2,2,2,'i','d',1,3,0,1,'v',1,0,3,'o','l','d'})descriptor+=static_cast<char>(c);
+        auto row=[](Value id,Value v){Blob b(1,'\1');for(auto x:{id,v}){b+='\1';for(unsigned i=0;i<8;++i)b+=static_cast<char>(static_cast<std::uint64_t>(x)>>(8*i));}return b;};
+        t.write_blob("c:legacy",descriptor);t.write_blob("n:old","legacy");
+        t.write_blob("r:legacy:1",row(1,7));t.write_blob("x:old:i7:1",{});check(t.commit().ok,"legacy fixture");
+    }
+    {
+        Engine e(d.path);Session s(e);
+        check(s.execute("SELECT id FROM legacy WHERE v = 7;")=="id\n1\n(1 rows)","legacy index read");
+        s.execute("CREATE INDEX fresh ON legacy (v);");
+        s.execute("UPDATE legacy SET v = -3 WHERE id = 1;");
+        auto t=e.begin();check(!t.read_blob("x:old:i7:1")&&t.read_blob("x:old:i-3:1").has_value(),"legacy maintenance");
+        check(s.execute("SELECT id FROM legacy WHERE v < 0;")=="id\n1\n(1 rows)","new index on legacy table");
+    }
+}
 void ordered_indexes(){
     Temp d;
     {
@@ -304,4 +324,4 @@ void concurrent(){
     {Engine e(d.path);auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"concurrent replay");}}
 }
 }
-int main(){try{dynamic_keys();sql();typed();indexes();queries();ordered_indexes();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{dynamic_keys();sql();typed();indexes();queries();legacy_indexes();ordered_indexes();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
