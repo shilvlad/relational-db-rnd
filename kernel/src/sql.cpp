@@ -1,8 +1,6 @@
 #include "rdb/sql.hpp"
 #include <algorithm>
 #include <chrono>
-#include <iomanip>
-#include <locale>
 #include <bit>
 #include <limits>
 #include <variant>
@@ -280,6 +278,7 @@ struct Acc{
 struct ResultValue{
     Field value;
     Wide numerator=0;std::uint64_t denominator=0; // nonzero for exact numeric aggregate
+    bool fractional=false;
 };
 using Result=std::vector<ResultValue>;
 bool null_result(const ResultValue& v){return !v.denominator&&is_null(v.value);}
@@ -292,7 +291,7 @@ int compare(const ResultValue& a,const ResultValue& b){
 }
 std::string format_result(const ResultValue& v){
     if(!v.denominator)return show(v.value);
-    if(v.denominator==1)return wide_text(v.numerator);
+    if(!v.fractional)return wide_text(v.numerator);
     // Decimal display rounded to 6 places, ties away from zero.
     Wide n=v.numerator;bool neg=n<0;if(neg)n=-n;
     Wide scaled=(n*1000000+v.denominator/2)/v.denominator;
@@ -375,7 +374,7 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
                 else if(x.agg==Agg::count)r.push_back({{},Wide(a.count),1});
                 else if(!a.count)r.push_back({{},0,0});
                 else if(x.agg==Agg::sum)r.push_back({{},a.sum,1});
-                else if(x.agg==Agg::avg)r.push_back({{},a.sum,a.count});
+                else if(x.agg==Agg::avg)r.push_back({{},a.sum,a.count,true});
                 else r.push_back({a.extreme,0,0});
             }
             result.push_back(std::move(r));
