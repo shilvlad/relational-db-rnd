@@ -1,5 +1,6 @@
 #include "rdb/sql.hpp"
 #include <algorithm>
+#include <chrono>
 #include <bit>
 #include <limits>
 #include <variant>
@@ -211,9 +212,11 @@ std::string explain(const Schema& s,const Predicates& filters,Plan p){
     if(p.access==Access::secondary)return "Index Scan using "+s.columns[filters[p.filter].col].index_name;
     return "Full Scan";
 }
-std::map<Value,Row> select_rows(Engine::Transaction& tx,const std::string& t,const Schema& s,const Predicates& filters,Plan p){
+struct ScanStats{std::size_t visited=0,index_entries=0;};
+std::map<Value,Row> select_rows(Engine::Transaction& tx,const std::string& t,const Schema& s,const Predicates& filters,Plan p,ScanStats* stats=nullptr){
     std::map<Value,Row> rows;
     auto visit=[&](const std::string& k,const Blob& b){
+        if(stats)++stats->visited;
         auto row=stored_row(s,t,k,b);auto pk=std::get<Value>(row[s.pk]);if(matches(row,filters))rows.emplace(pk,std::move(row));
     };
     if(p.access==Access::primary){
@@ -221,6 +224,7 @@ std::map<Value,Row> select_rows(Engine::Transaction& tx,const std::string& t,con
     }else if(p.access==Access::secondary){
         const auto& f=filters[p.filter];auto pr=idx_prefix(s.columns[f.col],f.value);
         for(const auto& [ik,v]:tx.scan_blob(pr)){
+            if(stats){++stats->index_entries;++stats->visited;}
             require(v&&v->empty(),"invalid index value");Value id=0;
             auto [end,ec]=std::from_chars(ik.data()+pr.size(),ik.data()+ik.size(),id);
             require(ec==std::errc{}&&end==ik.data()+ik.size(),"invalid index key");
@@ -232,6 +236,169 @@ std::map<Value,Row> select_rows(Engine::Transaction& tx,const std::string& t,con
         for(const auto& [k,b]:tx.scan_blob(prefix(t)))visit(k,*b);
     }
     return rows;
+}
+enum class Agg{none,count,sum,avg,min,max};
+struct Projection{Agg agg;std::size_t col;bool star;std::string label;};
+constexpr std::size_t no_col=std::numeric_limits<std::size_t>::max();
+struct RawProjection{Agg agg=Agg::none;std::string col;bool star=false;std::string alias;};
+Agg aggregate(const std::string& n){
+    if(n=="count")return Agg::count;
+    if(n=="sum")return Agg::sum;
+    if(n=="avg")return Agg::avg;
+    if(n=="min")return Agg::min;
+    if(n=="max")return Agg::max;
+    return Agg::none;
+}
+std::string agg_name(Agg a){
+    switch(a){case Agg::count:return "count";case Agg::sum:return "sum";case Agg::avg:return "avg";case Agg::min:return "min";case Agg::max:return "max";default:return "";}
+}
+using Wide=__int128_t;
+std::string wide_text(Wide n){
+    if(n==0)return "0";
+    bool neg=n<0;if(neg)n=-n;std::string out;
+    while(n){out+=char('0'+n%10);n/=10;}
+    if(neg)out+='-';
+    std::reverse(out.begin(),out.end());return out;
+}
+// Exact sum and rational AVG ordering: at most 65536 signed int64 inputs,
+// so sums and cross-products fit in signed 128-bit arithmetic.
+struct Acc{
+    std::uint64_t count=0;Wide sum=0;Field extreme;
+    void add(const Projection& p,const Row& row){
+        if(p.agg==Agg::none)return;
+        if(p.star){++count;return;}
+        const auto& v=row[p.col];if(is_null(v))return;
+        ++count;
+        if(p.agg==Agg::sum||p.agg==Agg::avg)sum+=std::get<Value>(v);
+        if(p.agg==Agg::min||p.agg==Agg::max){
+            if(is_null(extreme)||(p.agg==Agg::min?v<extreme:v>extreme))extreme=v;
+        }
+    }
+};
+struct ResultValue{
+    Field value;
+    Wide numerator=0;std::uint64_t denominator=0; // nonzero for exact numeric aggregate
+    bool fractional=false;
+};
+using Result=std::vector<ResultValue>;
+bool null_result(const ResultValue& v){return !v.denominator&&is_null(v.value);}
+int compare(const ResultValue& a,const ResultValue& b){
+    if(a.denominator&&b.denominator){
+        Wide x=a.numerator*b.denominator,y=b.numerator*a.denominator;return x<y?-1:x>y?1:0;
+    }
+    require(!a.denominator&&!b.denominator,"incompatible sort values");
+    return a.value<b.value?-1:a.value>b.value?1:0;
+}
+std::string format_result(const ResultValue& v){
+    if(!v.denominator)return show(v.value);
+    if(!v.fractional)return wide_text(v.numerator);
+    // Decimal display rounded to 6 places, ties away from zero.
+    Wide n=v.numerator;bool neg=n<0;if(neg)n=-n;
+    Wide scaled=(n*1000000+v.denominator/2)/v.denominator;
+    std::string out=wide_text(scaled/1000000),frac=wide_text(scaled%1000000);
+    frac.insert(frac.begin(),6-frac.size(),'0');
+    return (neg&&scaled?"-":"")+out+"."+frac;
+}
+struct Sort{std::size_t col;bool desc;bool nulls_first;};
+std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,bool analyze){
+    bool all=p.take("*");std::vector<RawProjection> raw;
+    if(!all){
+        do{
+            auto name=p.name();RawProjection item;
+            if(p.take("(")){
+                item.agg=aggregate(name);require(item.agg!=Agg::none,"unsupported aggregate");
+                item.star=p.take("*");require(!item.star||item.agg==Agg::count,"only COUNT accepts *");
+                if(!item.star)item.col=p.name();
+                p.expect(")");
+            }else item.col=name;
+            if(p.take("as"))item.alias=p.name();
+            raw.push_back(std::move(item));require(raw.size()<=64,"projection limit");
+        }while(p.take(","));
+    }
+    p.expect("from");auto t=p.name();auto s=schema(tx,t);
+    std::vector<Projection> proj;
+    if(all)for(std::size_t i=0;i<s.columns.size();++i)proj.push_back({Agg::none,i,false,s.columns[i].name});
+    else for(const auto& item:raw){
+        auto col=item.star?no_col:s.index(item.col);
+        if(item.agg==Agg::sum||item.agg==Agg::avg)require(s.columns[col].type==Type::integer||s.columns[col].type==Type::bigint,"SUM/AVG require numeric column");
+        std::string label=item.alias.empty()?(item.agg==Agg::none?item.col:agg_name(item.agg)):item.alias;
+        proj.push_back({item.agg,col,item.star,std::move(label)});
+    }
+    auto filters=predicates(p,s);
+    std::vector<std::size_t> groups;
+    if(p.take("group")){
+        p.expect("by");do{auto i=s.index(p.name());require(std::find(groups.begin(),groups.end(),i)==groups.end(),"duplicate GROUP BY column");groups.push_back(i);}while(p.take(","));
+    }
+    bool grouped=!groups.empty()||std::any_of(proj.begin(),proj.end(),[](const auto& x){return x.agg!=Agg::none;});
+    if(grouped)for(const auto& x:proj)if(x.agg==Agg::none)require(std::find(groups.begin(),groups.end(),x.col)!=groups.end(),"nonaggregate column must be grouped");
+    std::vector<Sort> sorts;
+    if(p.take("order")){
+        p.expect("by");
+        do{
+            auto name=p.name();std::size_t i=no_col;
+            for(std::size_t j=0;j<proj.size();++j)if(proj[j].label==name){require(i==no_col,"ambiguous ORDER BY label");i=j;}
+            require(i!=no_col,"ORDER BY requires projected column or alias");
+            bool desc=p.take("desc");if(!desc)p.take("asc");
+            bool first=desc;
+            if(p.take("nulls")){if(p.take("first"))first=true;else{p.expect("last");first=false;}}
+            sorts.push_back({i,desc,first});
+        }while(p.take(","));
+    }
+    std::size_t limit=std::numeric_limits<std::size_t>::max(),offset=0;
+    if(p.take("limit")){auto n=p.integer();require(n>=0,"negative LIMIT");limit=static_cast<std::size_t>(n);}
+    if(p.take("offset")){auto n=p.integer();require(n>=0,"negative OFFSET");offset=static_cast<std::size_t>(n);}
+    p.end();auto chosen=plan(s,filters);
+    auto description=explain(s,filters,chosen);
+    if(grouped)description+="\nAggregate";
+    if(!sorts.empty())description+="\nSort";
+    if(limit!=std::numeric_limits<std::size_t>::max()||offset)description+="\nLimit/Offset";
+    if(explaining&&!analyze)return description;
+    auto start=std::chrono::steady_clock::now();ScanStats stats;
+    auto rows=select_rows(tx,t,s,filters,chosen,&stats);
+    std::vector<Result> result;
+    if(!grouped){
+        for(const auto& [pk,row]:rows){(void)pk;Result r;for(const auto& x:proj)r.push_back({row[x.col],0,0});result.push_back(std::move(r));}
+    }else{
+        std::map<Row,std::vector<Acc>> states;
+        if(groups.empty())states.emplace(Row{},std::vector<Acc>(proj.size()));
+        for(const auto& [pk,row]:rows){
+            (void)pk;Row g;for(auto i:groups)g.push_back(row[i]);
+            auto [it,inserted]=states.try_emplace(std::move(g),proj.size());(void)inserted;
+            for(std::size_t i=0;i<proj.size();++i)it->second[i].add(proj[i],row);
+        }
+        for(const auto& [g,accs]:states){
+            Result r;
+            for(std::size_t i=0;i<proj.size();++i){
+                const auto& x=proj[i];const auto& a=accs[i];
+                if(x.agg==Agg::none)r.push_back({g[std::find(groups.begin(),groups.end(),x.col)-groups.begin()],0,0});
+                else if(x.agg==Agg::count)r.push_back({{},Wide(a.count),1});
+                else if(!a.count)r.push_back({{},0,0});
+                else if(x.agg==Agg::sum)r.push_back({{},a.sum,1});
+                else if(x.agg==Agg::avg)r.push_back({{},a.sum,a.count,true});
+                else r.push_back({a.extreme,0,0});
+            }
+            result.push_back(std::move(r));
+        }
+    }
+    if(!sorts.empty())std::stable_sort(result.begin(),result.end(),[&](const Result& a,const Result& b){
+        for(const auto& sort:sorts){
+            const auto& x=a[sort.col];const auto& y=b[sort.col];
+            bool nx=null_result(x),ny=null_result(y);
+            if(nx!=ny)return nx==sort.nulls_first;
+            if(nx)continue;
+            int c=compare(x,y);if(c)return sort.desc?c>0:c<0;
+        }
+        return false;
+    });
+    auto begin=std::min(offset,result.size());auto count=std::min(limit,result.size()-begin);
+    if(analyze){
+        auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
+        std::ostringstream o;o<<description<<"\nrows_visited="<<stats.visited<<"\nindex_entries="<<stats.index_entries<<"\nrows_matched="<<rows.size()<<"\nrows_before_limit="<<result.size()<<"\nrows_returned="<<count<<"\nexecution_ns="<<elapsed;return o.str();
+    }
+    std::ostringstream o;
+    for(std::size_t i=0;i<proj.size();++i){if(i)o<<'\t';o<<proj[i].label;}o<<'\n';
+    for(std::size_t j=begin;j<begin+count;++j){const auto& r=result[j];for(std::size_t i=0;i<r.size();++i){if(i)o<<'\t';o<<format_result(r[i]);}o<<'\n';}
+    o<<"("<<count<<" rows)";return o.str();
 }
 std::string statement(Parser& p,Engine::Transaction& tx){
     if(p.take("create")&&p.take("index")){
@@ -283,17 +450,8 @@ std::string statement(Parser& p,Engine::Transaction& tx){
         for(const auto& [pk,row]:rows){changes[key(t,pk)]=std::nullopt;index_changes(changes,s,&row,nullptr);}
         tx.watch_key(catalog(t));tx.apply_blob(std::move(changes));return "DELETE "+std::to_string(rows.size());
     }
-    bool explaining=p.take("explain");
-    if(p.take("select")){
-        bool all=p.take("*");std::vector<std::string> names;if(!all){do{names.push_back(p.name());}while(p.take(","));}
-        p.expect("from");auto t=p.name();auto s=schema(tx,t);std::vector<std::size_t> cols;
-        if(all){for(std::size_t i=0;i<s.columns.size();++i)cols.push_back(i);}else for(const auto& n:names)cols.push_back(s.index(n));
-        auto filters=predicates(p,s);p.end();auto chosen=plan(s,filters);
-        if(explaining)return explain(s,filters,chosen);
-        auto rows=select_rows(tx,t,s,filters,chosen);
-        std::ostringstream o;for(std::size_t i=0;i<cols.size();++i){if(i)o<<'\t';o<<s.columns[cols[i]].name;}o<<'\n';
-        for(const auto& [pk,row]:rows){(void)pk;for(std::size_t i=0;i<cols.size();++i){if(i)o<<'\t';o<<show(row[cols[i]]);}o<<'\n';}o<<"("<<rows.size()<<" rows)";return o.str();
-    }
+    bool explaining=p.take("explain");bool analyze=explaining&&p.take("analyze");
+    if(p.take("select"))return execute_select(p,tx,explaining,analyze);
     require(!explaining,"EXPLAIN supports SELECT only");
     if(p.take("show")){
         if(p.take("indexes")){p.expect("from");auto t=p.name();p.end();auto s=schema(tx,t);std::ostringstream o;o<<"index\tcolumn\n";for(const auto& c:s.columns)if(!c.index_name.empty())o<<c.index_name<<'\t'<<c.name<<'\n';return o.str();}
