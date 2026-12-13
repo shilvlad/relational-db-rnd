@@ -442,15 +442,45 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
     if(p.take("limit")){auto n=p.integer();require(n>=0,"negative LIMIT");limit=static_cast<std::size_t>(n);}
     if(p.take("offset")){auto n=p.integer();require(n>=0,"negative OFFSET");offset=static_cast<std::size_t>(n);}
     p.end();auto chosen=plan(s,filters);
+    bool index_order=false,reverse=false;
+    if(!grouped&&!sorts.empty()&&chosen.access!=Access::empty&&chosen.access!=Access::primary){
+        Plan best;bool found=false;
+        for(std::size_t i=0;i<s.ordered.size();++i){
+            auto candidate=bounds(s,filters,i);
+            const auto& idx=s.ordered[i];std::vector<std::size_t> order(idx.cols.begin()+candidate.equalities,idx.cols.end());order.push_back(s.pk);
+            bool desc=sorts.front().desc;
+            // All varying ordered fields must use the same direction. Nulls
+            // are physically last ascending and first descending.
+            std::size_t j=0;bool compatible=true;
+            for(const auto& sort:sorts){
+                auto col=proj[sort.col].col;
+                if(std::find(idx.cols.begin(),idx.cols.begin()+candidate.equalities,col)!=idx.cols.begin()+candidate.equalities)continue;
+                if(j>=order.size()||order[j++]!=col||sort.desc!=desc||(!s.columns[col].notnull&&sort.nulls_first!=desc)){compatible=false;break;}
+            }
+            if(compatible&&j>0&&(!found||candidate.score>best.score)){best=std::move(candidate);found=true;reverse=desc;}
+        }
+        if(found){chosen=std::move(best);index_order=true;}
+    }
     auto description=explain(s,filters,chosen);
     if(grouped)description+="\nAggregate";
-    if(!sorts.empty())description+="\nSort";
+    if(index_order)description+=reverse?"\nIndex Order DESC":"\nIndex Order ASC";
+    else if(!sorts.empty())description+="\nSort";
     if(limit!=std::numeric_limits<std::size_t>::max()||offset)description+="\nLimit/Offset";
     if(explaining&&!analyze)return description;
     auto start=std::chrono::steady_clock::now();ScanStats stats;
-    auto rows=select_rows(tx,t,s,filters,chosen,&stats);
+    std::map<Value,Row> rows;
     std::vector<Result> result;
-    if(!grouped){
+    std::size_t matched=0;
+    if(index_order){
+        auto cap=limit>std::numeric_limits<std::size_t>::max()-offset?std::numeric_limits<std::size_t>::max():limit+offset;
+        if(!limit)cap=0;
+        auto ordered=ordered_rows(tx,t,s,filters,chosen,reverse,cap,&stats);matched=ordered.size();
+        for(const auto& [pk,row]:ordered){(void)pk;Result r;for(const auto& x:proj)r.push_back({row[x.col],0,0});result.push_back(std::move(r));}
+    }else{
+        rows=select_rows(tx,t,s,filters,chosen,&stats);matched=rows.size();
+    }
+    if(index_order){}
+    else if(!grouped){
         for(const auto& [pk,row]:rows){(void)pk;Result r;for(const auto& x:proj)r.push_back({row[x.col],0,0});result.push_back(std::move(r));}
     }else{
         std::map<Row,std::vector<Acc>> states;
@@ -474,7 +504,7 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
             result.push_back(std::move(r));
         }
     }
-    if(!sorts.empty())std::stable_sort(result.begin(),result.end(),[&](const Result& a,const Result& b){
+    if(!index_order&&!sorts.empty())std::stable_sort(result.begin(),result.end(),[&](const Result& a,const Result& b){
         for(const auto& sort:sorts){
             const auto& x=a[sort.col];const auto& y=b[sort.col];
             bool nx=null_result(x),ny=null_result(y);
@@ -487,7 +517,7 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
     auto begin=std::min(offset,result.size());auto count=std::min(limit,result.size()-begin);
     if(analyze){
         auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
-        std::ostringstream o;o<<description<<"\nrows_visited="<<stats.visited<<"\nindex_entries="<<stats.index_entries<<"\nrows_matched="<<rows.size()<<"\nrows_before_limit="<<result.size()<<"\nrows_returned="<<count<<"\nexecution_ns="<<elapsed;return o.str();
+        std::ostringstream o;o<<description<<"\nrows_visited="<<stats.visited<<"\nindex_entries="<<stats.index_entries<<"\nrows_matched="<<matched<<"\nrows_before_limit="<<result.size()<<"\nrows_returned="<<count<<"\nexecution_ns="<<elapsed;if(index_order&&limit!=std::numeric_limits<std::size_t>::max())o<<"\nlimit_pushdown=true";return o.str();
     }
     std::ostringstream o;
     for(std::size_t i=0;i<proj.size();++i){if(i)o<<'\t';o<<proj[i].label;}o<<'\n';
