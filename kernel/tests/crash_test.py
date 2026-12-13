@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent v4 decoder and end-to-end SQL process crash tests."""
+"""Independent v5 decoder and end-to-end SQL process crash tests."""
 import os,pathlib,selectors,struct,subprocess,tempfile,time
 P=pathlib.Path
 def crc(data):
@@ -12,21 +12,22 @@ def decode(path):
     data=path.read_bytes();off=0;values={};lsn=None
     while len(data)-off>=32:
         m,v,t,n,size,z,h=struct.unpack_from("<IIQIIII",data,off)
-        assert v==4 and z==0 and h==crc(data[off:off+28]) and n<=65536 and 13*n<=size<=140*n
-        assert m==(0x34424452 if lsn is None else 0x34584e54)
+        assert v==5 and z==0 and h==crc(data[off:off+28]) and n<=65536 and 9*n<=size<=4232*n
+        assert m==(0x35424452 if lsn is None else 0x35584e54)
         end=off+36+size
         if end>len(data):break
         assert struct.unpack_from("<I",data,end-4)[0]==crc(data[off:end-4])
         pos=off+32;prev=b""
         for _ in range(n):
-            length,flag,reserved,value=struct.unpack_from("<HBBq",data,pos)
-            assert 1<=length<=128 and flag in (0,1) and reserved==0 and (flag or value==0)
-            key=data[pos+12:pos+12+length];assert len(key)==length and key>prev;prev=key
+            length,flag,reserved,vlen=struct.unpack_from("<HBBI",data,pos)
+            assert 1<=length<=128 and flag in (0,1) and reserved==0 and vlen<=4096 and (flag or vlen==0)
+            key=data[pos+8:pos+8+length];assert len(key)==length and key>prev;prev=key
+            value=data[pos+8+length:pos+8+length+vlen];assert len(value)==vlen
             if flag:values[key]=value
             else:
                 assert lsn is not None
                 values.pop(key,None)
-            pos+=12+length
+            pos+=8+length+vlen
         assert pos==end-4
         if lsn is not None:assert t==lsn+1 and n>0
         lsn=t;off=end
@@ -37,7 +38,7 @@ def run(binary,d,sql,cp=1):
 def kill(binary,d,stage):
     env=os.environ.copy();env["RDB_FAULT"]=stage
     p=subprocess.Popen([str(binary),str(d),"--checkpoint-every","1"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
-    p.stdin.write(b"BEGIN;\nDELETE FROM t WHERE id = 1;\nINSERT INTO t VALUES (2, 20);\nINSERT INTO t VALUES (3, -30);\nCOMMIT;\n");p.stdin.flush()
+    p.stdin.write(b"BEGIN;\nDELETE FROM t WHERE id = 1;\nINSERT INTO t VALUES (2, 20, '', false);\nINSERT INTO t VALUES (3, -30, NULL, NULL);\nCOMMIT;\n");p.stdin.flush()
     sel=selectors.DefaultSelector();sel.register(p.stdout,selectors.EVENT_READ)
     data=b"";end=time.monotonic()+15
     try:
@@ -56,13 +57,20 @@ def kill(binary,d,stage):
     assert p.returncode==-9
 def main(binary):
     binary=P(binary).resolve()
-    old={b"c:t":1,b"r:t:1":10};new={b"c:t":1,b"r:t:2":20,b"r:t:3":-30}
+    # Independent expected schema and typed row encodings.
+    schema=b"\x01\x04\x02id\x01\x03\x05value\x01\x00\x04note\x04\x00\x07enabled\x03\x00"
+    def row(id,value,note,enabled):
+        return (b"\x01\x01"+struct.pack("<q",id)+b"\x01"+struct.pack("<q",value)
+                +(b"\x00" if note is None else b"\x01"+struct.pack("<H",len(note))+note)
+                +(b"\x00" if enabled is None else bytes([1,enabled])))
+    old={b"c:t":schema,b"r:t:1":row(1,10,b"old",True)}
+    new={b"c:t":schema,b"r:t:2":row(2,20,b"",False),b"r:t:3":row(3,-30,None,None)}
     with tempfile.TemporaryDirectory() as td:
         root=P(td)
         stages=("before-wal","partial-wal","wal-written","wal-synced","published","checkpoint-written","checkpoint-synced","checkpoint-renamed","checkpoint-dir-synced")
         for stage in stages:
             d=root/stage;d.mkdir()
-            p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT);\nINSERT INTO t VALUES (1, 10);\n")
+            p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT, note TEXT, enabled BOOLEAN);\nINSERT INTO t VALUES (1, 10, 'old', true);\n")
             assert p.returncode==0,p.stderr
             assert decode(d/"data.rdb")== (2,old,0)
             kill(binary,d,stage)
@@ -70,13 +78,13 @@ def main(binary):
             if stage in ("before-wal","partial-wal"):assert lsn==2 and vals==old
             else:assert lsn==3 and vals==new
             assert tail==(17 if stage=="partial-wal" else 0)
-            p=run(binary,d,"SELECT * FROM t;\nINSERT INTO t VALUES (4, 40);\nSELECT * FROM t;\n")
+            p=run(binary,d,"SELECT * FROM t;\nINSERT INTO t VALUES (4, 40, 'restart', true);\nSELECT * FROM t;\n")
             assert p.returncode==0,p.stdout+p.stderr
             assert ("1\t10" in p.stdout)==(vals==old)
             assert ("2\t20" in p.stdout)==(vals==new)
-            assert decode(d/"data.rdb")== (lsn+1,vals|{b"r:t:4":40},0)
+            assert decode(d/"data.rdb")== (lsn+1,vals|{b"r:t:4":row(4,40,b"restart",True)},0)
         d=root/"corrupt";d.mkdir()
-        p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT);\nINSERT INTO t VALUES (1, 10);\n",0)
+        p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT, note TEXT, enabled BOOLEAN);\nINSERT INTO t VALUES (1, 10, 'old', true);\n",0)
         assert p.returncode==0
         f=d/"data.rdb";original=f.read_bytes();assert decode(f)==(2,old,0)
         for i in (0,16,28,35,36,52,64,len(original)-1):
@@ -85,7 +93,7 @@ def main(binary):
             assert p.returncode==2 and not p.stdout
         f.write_bytes(original)
         # Truncate every byte in the last frame; only the full frame may publish.
-        second=36+36+15  # image:36; catalog frame:36+12+3
+        second=36+36+8+3+len(schema)  # empty image + catalog frame
         assert decode(f)[0]==2
         for cut in range(second,len(original)+1):
             f.write_bytes(original[:cut])

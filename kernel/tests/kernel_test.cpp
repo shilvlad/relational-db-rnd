@@ -67,6 +67,47 @@ void sql(){
     {Engine e(d.path);Session s(e);check(s.execute("SELECT * FROM accounts;")=="id\tvalue\n-2\t-9223372036854775808\n(1 rows)","SQL replay");
      check(s.execute("SELECT * FROM other;")=="id\tvalue\n3\t99\n(1 rows)","table namespaces");}
 }
+void typed(){
+    Temp d;
+    {
+        Engine e(d.path,{8,50,2});Session a(e),b(e);
+        a.execute("CREATE TABLE users (name TEXT NOT NULL, uid INTEGER PRIMARY KEY, enabled BOOLEAN, balance BIGINT, note TEXT);");
+        a.execute("INSERT INTO users (uid, name, enabled, balance) VALUES (2147483647, 'O''Brien', true, 9223372036854775807);");
+        check(a.execute("SELECT name, note, enabled FROM users WHERE uid = 2147483647;")=="name\tnote\tenabled\n'O''Brien'\tNULL\ttrue\n(1 rows)","typed projection");
+        a.execute("INSERT INTO users VALUES ('', -2147483648, false, -9223372036854775808, 'NULL');");
+        check(a.execute("SELECT name, note FROM users WHERE uid = -2147483648;")=="name\tnote\n''\t'NULL'\n(1 rows)","empty string vs NULL");
+        fails([&]{a.execute("INSERT INTO users (uid, name) VALUES (2147483648, 'x');");});
+        fails([&]{a.execute("INSERT INTO users (uid, name) VALUES (-2147483649, 'x');");});
+        fails([&]{a.execute("INSERT INTO users (uid, name) VALUES (1, NULL);");});
+        fails([&]{a.execute("INSERT INTO users (name) VALUES ('x');");});
+        fails([&]{a.execute("INSERT INTO users (uid, name, enabled) VALUES (1, 'x', 1);");});
+        fails([&]{a.execute("INSERT INTO users (uid, name, balance) VALUES (1, 'x', 9223372036854775808);");});
+        fails([&]{a.execute("INSERT INTO users (uid, name) VALUES (1, '"+std::string(4096,'x')+"');");});
+        fails([&]{a.execute("CREATE TABLE bad (a TEXT PRIMARY KEY);");});
+        fails([&]{a.execute("CREATE TABLE bad (a INTEGER);");});
+        fails([&]{a.execute("CREATE TABLE bad (a INTEGER PRIMARY KEY, b BIGINT PRIMARY KEY);");});
+        fails([&]{a.execute("CREATE TABLE bad (a INTEGER PRIMARY KEY, a TEXT);");});
+        fails([&]{a.execute("UPDATE users SET uid = 2 WHERE uid = 2147483647;");});
+        fails([&]{a.execute("UPDATE users SET name = NULL WHERE uid = 2147483647;");});
+        check(a.execute("DESCRIBE users;").find("uid\tINTEGER\ttrue\ttrue")!=std::string::npos,"describe");
+        a.execute("BEGIN;");b.execute("BEGIN;");
+        a.execute("UPDATE users SET note = 'new', enabled = false WHERE uid = 2147483647;");
+        check(a.execute("SELECT note FROM users WHERE uid = 2147483647;").find("'new'")!=std::string::npos,"read own update");
+        a.execute("COMMIT;");
+        check(b.execute("SELECT note FROM users WHERE uid = 2147483647;").find("NULL")!=std::string::npos,"old typed snapshot");
+        b.execute("UPDATE users SET balance = 1 WHERE uid = 2147483647;");fails([&]{b.execute("COMMIT;");});
+        a.execute("BEGIN;");a.execute("UPDATE users SET note = NULL WHERE uid = 2147483647;");a.execute("ROLLBACK;");
+        a.execute("BEGIN;");a.execute("CREATE TABLE ephemeral (x BIGINT PRIMARY KEY);");a.execute("INSERT INTO ephemeral VALUES (7);");a.execute("ROLLBACK;");
+        fails([&]{b.execute("SELECT * FROM ephemeral;");});
+        {auto t=e.begin();t.write_blob("binary",std::string("a\0b",3));check(t.read_blob("binary")==std::string("a\0b",3),"binary payload");check(t.commit().ok,"binary commit");}
+    }
+    {
+        Engine e(d.path);Session s(e);
+        check(s.execute("SELECT name, note, enabled FROM users WHERE uid = 2147483647;")=="name\tnote\tenabled\n'O''Brien'\t'new'\tfalse\n(1 rows)","typed restart");
+        check(s.execute("SELECT balance FROM users WHERE uid = -2147483648;")=="balance\n-9223372036854775808\n(1 rows)","signed restart");
+        auto t=e.begin();check(t.read_blob("binary")==std::string("a\0b",3),"binary restart");
+    }
+}
 void concurrent(){
     Temp d;std::vector<std::vector<unsigned>> totals(4,std::vector<unsigned>(16));
     {
@@ -91,4 +132,4 @@ void concurrent(){
     {Engine e(d.path);auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"concurrent replay");}}
 }
 }
-int main(){try{dynamic_keys();sql();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{dynamic_keys();sql();typed();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
