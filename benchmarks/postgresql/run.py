@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Matched SQL baseline: persistent local RDB CLI versus persistent psql."""
-import argparse,csv,json,math,os,pathlib,platform,random,re,resource,selectors,statistics,subprocess,tempfile,time,uuid
+import argparse,csv,json,math,os,pathlib,platform,random,re,selectors,statistics,subprocess,tempfile,time,uuid
 P=pathlib.Path
 class Client:
     def __init__(self,argv,kind):
         self.kind=kind
+        self.closed=False
         self.err=tempfile.TemporaryFile()
         self.p=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.err,bufsize=0)
         self.sel=selectors.DefaultSelector()
@@ -42,6 +43,8 @@ class Client:
                     return rows[1:]
                 rows.append(line)
     def close(self):
+        if self.closed:return
+        self.closed=True
         try:
             self.p.stdin.close()
             if self.p.wait(timeout=30)!=0:
@@ -50,6 +53,8 @@ class Client:
             if self.p.poll() is None:self.p.kill();self.p.wait()
             self.sel.close();self.err.close();self.p.stdout.close()
     def abort(self):
+        if self.closed:return
+        self.closed=True
         if self.p.poll() is None:self.p.kill();self.p.wait()
         self.sel.close();self.err.close();self.p.stdin.close();self.p.stdout.close()
 def rows_text(rows):
@@ -126,6 +131,20 @@ def pg_init(c,schema):
 def pg_cleanup(schema):
     # Only the unique schema created by this trial is removed.
     subprocess.run(["psql","-X","-q","-v","ON_ERROR_STOP=1","-c",f"DROP SCHEMA IF EXISTS {schema} CASCADE;"],check=True,capture_output=True,timeout=60)
+def process_sample(pid):
+    try:
+        # /proc stat after the final ')' (comm can contain spaces).
+        fields=(P("/proc")/str(pid)/"stat").read_text().rsplit(")",1)[1].split()
+        status=(P("/proc")/str(pid)/"status").read_text()
+        hwm=re.search(r"^VmHWM:\s+(\d+)",status,re.M)
+        rss=re.search(r"^VmRSS:\s+(\d+)",status,re.M)
+        return {"cpu_ticks":int(fields[11])+int(fields[12]),"peak_rss_kib":int(hwm[1]) if hwm else None,"rss_kib":int(rss[1]) if rss else None}
+    except (OSError,ValueError,IndexError):
+        return None
+def wal_position(c):
+    value=c.run("SELECT pg_current_wal_insert_lsn();",True)[0]
+    hi,lo=value.split("/")
+    return (int(hi,16)<<32)+int(lo,16)
 def percentile(values,p):
     return sorted(values)[max(0,math.ceil(p*len(values))-1)]
 def main():
@@ -133,11 +152,12 @@ def main():
     p.add_argument("--rdb",required=True,type=P);p.add_argument("--rows",type=int,default=512)
     p.add_argument("--ops",type=int,default=40);p.add_argument("--trials",type=int,default=3)
     p.add_argument("--seed",type=int,default=12345);p.add_argument("--checkpoint-every",type=int,default=256)
+    p.add_argument("--local-pg-process",action="store_true",help="Sample local PostgreSQL backend /proc only on a trusted local server")
     p.add_argument("--out",required=True,type=P);p.add_argument("--data-dir",type=P,default=None)
     a=p.parse_args()
     if not (32<=a.rows<=10000 and 1<=a.ops<=2000 and 5*a.rows+2*a.ops+8<=65536 and 1<=a.trials<=30 and a.checkpoint_every>=0):p.error("limits: rows 32..10000, ops 1..2000, trials 1..30; live-key cap")
     a.out.mkdir(parents=True,exist_ok=True)
-    raw=[];meta={"rows":a.rows,"orders":2*a.rows,"ops_per_workload":a.ops,"trials":a.trials,"seed":a.seed,"rdb_checkpoint_every":a.checkpoint_every,"platform":platform.platform(),"cpu_count":os.cpu_count(),"cpu_affinity":sorted(os.sched_getaffinity(0)),"pg_host":os.environ.get("PGHOST","default local socket"),"interfaces":"RDB persistent CLI pipes; PostgreSQL persistent psql pipes + libpq transport","trial_settings":[]}
+    raw=[];meta={"rows":a.rows,"orders":2*a.rows,"ops_per_workload":a.ops,"trials":a.trials,"seed":a.seed,"rdb_checkpoint_every":a.checkpoint_every,"platform":platform.platform(),"cpu_count":os.cpu_count(),"cpu_affinity":sorted(os.sched_getaffinity(0)),"pg_host":os.environ.get("PGHOST","default local socket"),"interfaces":"RDB persistent CLI pipes; PostgreSQL persistent psql pipes + libpq transport","trial_settings":[],"process_metrics":[],"pg_wal":[],"clock_ticks_per_second":os.sysconf("SC_CLK_TCK")}
     for cmd,key in [(["git","rev-parse","HEAD"],"commit"),(["lscpu"],"lscpu"),(["lsblk","-o","NAME,SIZE,ROTA,TYPE,MOUNTPOINTS"],"lsblk"),(["findmnt","-T",str(a.data_dir or tempfile.gettempdir())],"rdb_mount")]:
         try:meta[key]=subprocess.check_output(cmd,text=True,stderr=subprocess.STDOUT,timeout=10)
         except (OSError,subprocess.SubprocessError):meta[key]="unavailable"
@@ -155,6 +175,9 @@ def main():
                     setup(c,a.rows,accounts,orders);snapshot(c,accounts,orders)
                     # Identical untimed point reads before measurement.
                     for k in range(1,33):c.run(f"SELECT id, balance FROM accounts WHERE id = {k};",True)
+                    pid=c.p.pid if kind=="rdb" else int(c.run("SELECT pg_backend_pid();",True)[0]) if a.local_pg_process else None
+                    before=process_sample(pid) if pid else None
+                    wal_before=wal_position(c) if kind=="pg" else None
                     for name,i,k,b,v,k2 in trace:
                         statements,expected,apply=operation(name,i,k,b,v,k2,a.rows,accounts,orders)
                         start=time.perf_counter_ns()
@@ -166,6 +189,10 @@ def main():
                             raise RuntimeError(f"{kind} {name} oracle mismatch: {result[:5]} != {expected[:5]}")
                         if apply:apply()
                         raw.append({"engine":kind,"trial":trial,"workload":name,"operation":i,"latency_ns":elapsed,"statements":len(statements),"write":int(apply is not None)})
+                    wal_after=wal_position(c) if kind=="pg" else None
+                    after=process_sample(pid) if pid else None
+                    if before and after:meta["process_metrics"].append({"trial":trial,"engine":kind,"cpu_seconds":(after["cpu_ticks"]-before["cpu_ticks"])/meta["clock_ticks_per_second"],"peak_rss_kib":after["peak_rss_kib"],"rss_kib":after["rss_kib"]})
+                    if wal_before is not None:meta["pg_wal"].append({"trial":trial,"cluster_wal_insert_bytes":wal_after-wal_before})
                     snapshot(c,accounts,orders)
                     c.close()
                     if kind=="rdb":
