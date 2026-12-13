@@ -16,6 +16,11 @@ int main(int argc,char** argv){
         bool failed=false;std::string line;
         while(std::getline(std::cin,line)){
             if(line.find_first_not_of(" \t\r\n")==std::string::npos)continue;
+            if(line==".metrics"){
+                auto m=engine.metrics();
+                std::cout<<"{\"wal_bytes\":"<<m.wal_bytes<<",\"wal_syncs\":"<<m.wal_syncs<<",\"checkpoint_bytes\":"<<m.checkpoint_bytes<<",\"checkpoints\":"<<m.checkpoints<<"}\n"<<std::flush;
+                continue;
+            }
             try{std::cout<<session.execute(line)<<'\n'<<std::flush;}
             catch(const std::exception& e){failed=true;std::cout<<"ERROR: "<<e.what()<<'\n'<<std::flush;}
         }

@@ -1,0 +1,42 @@
+name: PostgreSQL comparison pilot
+on:
+  pull_request:
+    paths:
+      - 'benchmarks/postgresql/**'
+      - 'kernel/**'
+      - '.github/workflows/pg-benchmark.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  matched-sql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S kernel -B build/kernel -DCMAKE_BUILD_TYPE=Release && cmake --build build/kernel -j2
+      - name: Start isolated PostgreSQL 16
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-16 postgresql-client-16
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          mkdir -p "$RUNNER_TEMP/pg-socket"
+          initdb -D "$RUNNER_TEMP/rdb-pg" -A trust --no-locale
+          pg_ctl -D "$RUNNER_TEMP/rdb-pg" -l "$RUNNER_TEMP/rdb-pg.log" -o "-h '' -k $RUNNER_TEMP/pg-socket -p 55432" -w start
+          echo "PGHOST=$RUNNER_TEMP/pg-socket" >> "$GITHUB_ENV"
+          echo "PGPORT=55432" >> "$GITHUB_ENV"
+          echo "PGDATABASE=postgres" >> "$GITHUB_ENV"
+      - name: Matched workload pilot
+        run: python3 benchmarks/postgresql/run.py --rdb build/kernel/rdb-cli --rows 512 --ops 40 --trials 3 --local-pg-process --out results/pg-pilot
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pg-comparison-pilot
+          path: results/pg-pilot/
+      - name: Stop isolated PostgreSQL
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/rdb-pg/postmaster.pid" ]; then
+            /usr/lib/postgresql/16/bin/pg_ctl -D "$RUNNER_TEMP/rdb-pg" -m fast -w stop
+          fi
