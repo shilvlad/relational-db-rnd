@@ -9,6 +9,9 @@ namespace rdb {
 using Value=std::int64_t;
 using Lsn=std::uint64_t;
 using Writes=std::map<std::string,std::optional<Value>>;
+using Blob=std::string;
+using BlobWrites=std::map<std::string,std::optional<Blob>>;
+inline constexpr std::size_t max_blob_bytes=4096;
 struct Commit {bool ok; Lsn lsn;};
 struct Options {std::size_t batch=16,wait_us=100,checkpoint_every=256;};
 class Engine {
@@ -20,7 +23,7 @@ public:
         std::shared_ptr<Impl> p;
         Lsn timestamp;
         bool open=true;
-        Writes writes;
+        BlobWrites writes;
         Transaction(std::shared_ptr<Impl>,Lsn);
         void ensure()const;
         void close();
@@ -33,6 +36,9 @@ public:
         std::optional<Value> read(const std::string&)const;
         Writes scan(const std::string& prefix)const;
         void write(const std::string&,Value);
+        std::optional<Blob> read_blob(const std::string&)const;
+        BlobWrites scan_blob(const std::string&)const;
+        void write_blob(const std::string&,Blob);
         void erase(const std::string&);
         Commit commit();
         void rollback();
