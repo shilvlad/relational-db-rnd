@@ -1,6 +1,7 @@
 #include "rdb/sql.hpp"
 #include <algorithm>
 #include <unordered_map>
+#include <type_traits>
 #include <chrono>
 #include <bit>
 #include <limits>
@@ -364,7 +365,7 @@ std::string wide_text(Wide n){
     if(neg)out+='-';
     std::reverse(out.begin(),out.end());return out;
 }
-// Exact sum and rational AVG ordering: at most 65536 signed int64 inputs,
+// Exact sum and rational AVG ordering: at most 65536 signed int64 inputs, including joins,
 // so sums and cross-products fit in signed 128-bit arithmetic.
 struct Acc{
     std::uint64_t count=0;Wide sum=0;Field extreme;
@@ -513,7 +514,7 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
         }
         require(j.kind!=JoinKind::index||indexed_join(j.rs,j.rc),"right join column requires index");
         join=std::move(j);
-    }else if(alias!=t){for(auto& c:s.columns)c.name=alias+"."+c.name;}
+    }else{for(auto& c:s.columns)c.name=alias+"."+c.name;}
     std::vector<Projection> proj;
     if(all)for(std::size_t i=0;i<s.columns.size();++i)proj.push_back({Agg::none,i,false,unqualified(s.columns[i].name)});
     else for(const auto& item:raw){
@@ -534,7 +535,7 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
         p.expect("by");
         do{
             auto name=p.reference();std::size_t i=no_col;
-            auto qualified=name.find('.')!=std::string::npos?std::optional<std::size_t>(s.index(name)):std::nullopt;
+            std::optional<std::size_t> qualified;if(name.find('.')!=std::string::npos)qualified=s.index(name);
             for(std::size_t j=0;j<proj.size();++j)if(qualified?(proj[j].agg==Agg::none&&proj[j].col==*qualified):proj[j].label==name){require(i==no_col,"ambiguous ORDER BY label");i=j;}
             require(i!=no_col,"ORDER BY requires projected column or alias");
             bool desc=p.take("desc");if(!desc)p.take("asc");
