@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Independent v4 decoder and end-to-end SQL process crash tests."""
+import os,pathlib,selectors,struct,subprocess,tempfile,time
+P=pathlib.Path
+def crc(data):
+    c=0xffffffff
+    for b in data:
+        c^=b
+        for _ in range(8):c=(c>>1)^(0x82f63b78 if c&1 else 0)
+    return c^0xffffffff
+def decode(path):
+    data=path.read_bytes();off=0;values={};lsn=None
+    while len(data)-off>=32:
+        m,v,t,n,size,z,h=struct.unpack_from("<IIQIIII",data,off)
+        assert v==4 and z==0 and h==crc(data[off:off+28]) and n<=65536 and 13*n<=size<=140*n
+        assert m==(0x34424452 if lsn is None else 0x34584e54)
+        end=off+36+size
+        if end>len(data):break
+        assert struct.unpack_from("<I",data,end-4)[0]==crc(data[off:end-4])
+        pos=off+32;prev=b""
+        for _ in range(n):
+            length,flag,reserved,value=struct.unpack_from("<HBBq",data,pos)
+            assert 1<=length<=128 and flag in (0,1) and reserved==0 and (flag or value==0)
+            key=data[pos+12:pos+12+length];assert len(key)==length and key>prev;prev=key
+            if flag:values[key]=value
+            else:
+                assert lsn is not None
+                values.pop(key,None)
+            pos+=12+length
+        assert pos==end-4
+        if lsn is not None:assert t==lsn+1 and n>0
+        lsn=t;off=end
+    assert lsn is not None
+    return lsn,values,len(data)-off
+def run(binary,d,sql,cp=1):
+    return subprocess.run([str(binary),str(d),"--checkpoint-every",str(cp)],input=sql,text=True,capture_output=True,timeout=20)
+def kill(binary,d,stage):
+    env=os.environ.copy();env["RDB_FAULT"]=stage
+    p=subprocess.Popen([str(binary),str(d),"--checkpoint-every","1"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
+    p.stdin.write(b"BEGIN;\nDELETE FROM t WHERE id = 1;\nINSERT INTO t VALUES (2, 20);\nINSERT INTO t VALUES (3, -30);\nCOMMIT;\n");p.stdin.flush()
+    sel=selectors.DefaultSelector();sel.register(p.stdout,selectors.EVENT_READ)
+    data=b"";end=time.monotonic()+15
+    try:
+        while f"FAULT {stage}\n".encode() not in data:
+            left=end-time.monotonic()
+            if left<=0 or not sel.select(left):raise RuntimeError("timeout "+stage)
+            chunk=os.read(p.stdout.fileno(),4096)
+            if not chunk:raise RuntimeError(p.stderr.read().decode())
+            data+=chunk
+        competing=run(binary,d,"SHOW TABLES;\n")
+        assert competing.returncode==2 and "database lock" in competing.stderr
+    finally:
+        sel.close()
+        if p.poll() is None:p.kill()
+        p.communicate(timeout=10)
+    assert p.returncode==-9
+def main(binary):
+    binary=P(binary).resolve()
+    old={b"c:t":1,b"r:t:1":10};new={b"c:t":1,b"r:t:2":20,b"r:t:3":-30}
+    with tempfile.TemporaryDirectory() as td:
+        root=P(td)
+        stages=("before-wal","partial-wal","wal-written","wal-synced","published","checkpoint-written","checkpoint-synced","checkpoint-renamed","checkpoint-dir-synced")
+        for stage in stages:
+            d=root/stage;d.mkdir()
+            p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT);\nINSERT INTO t VALUES (1, 10);\n")
+            assert p.returncode==0,p.stderr
+            assert decode(d/"data.rdb")== (2,old,0)
+            kill(binary,d,stage)
+            lsn,vals,tail=decode(d/"data.rdb")
+            if stage in ("before-wal","partial-wal"):assert lsn==2 and vals==old
+            else:assert lsn==3 and vals==new
+            assert tail==(17 if stage=="partial-wal" else 0)
+            p=run(binary,d,"SELECT * FROM t;\nINSERT INTO t VALUES (4, 40);\nSELECT * FROM t;\n")
+            assert p.returncode==0,p.stdout+p.stderr
+            assert ("1\t10" in p.stdout)==(vals==old)
+            assert ("2\t20" in p.stdout)==(vals==new)
+            assert decode(d/"data.rdb")== (lsn+1,vals|{b"r:t:4":40},0)
+        d=root/"corrupt";d.mkdir()
+        p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT);\nINSERT INTO t VALUES (1, 10);\n",0)
+        assert p.returncode==0
+        f=d/"data.rdb";original=f.read_bytes();assert decode(f)==(2,old,0)
+        for i in (0,16,28,35,36,52,64,len(original)-1):
+            b=bytearray(original);b[i]^=1;f.write_bytes(b)
+            p=run(binary,d,"SHOW TABLES;\n",0)
+            assert p.returncode==2 and not p.stdout
+        f.write_bytes(original)
+        # Truncate every byte in the last frame; only the full frame may publish.
+        second=36+36+15  # image:36; catalog frame:36+12+3
+        assert decode(f)[0]==2
+        for cut in range(second,len(original)+1):
+            f.write_bytes(original[:cut])
+            lsn,vals,tail=decode(f)
+            p=run(binary,d,"SELECT * FROM t;\n",0)
+            assert p.returncode==0,p.stderr
+            assert ("1\t10" in p.stdout)==(cut==len(original))
+            assert decode(f)==(lsn,vals,0)
+        print(f"PASS SQL crash/restart: {len(stages)} SIGKILL boundaries, exclusive open, 8 corruptions, {len(original)-second+1} WAL prefix cuts")
+if __name__=="__main__":
+    import sys
+    main(sys.argv[1])
