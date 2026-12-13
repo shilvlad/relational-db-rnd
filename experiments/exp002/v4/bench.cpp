@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -156,6 +157,36 @@ template<bool H>void self_test(){
     auto a=e.begin(),b=e.begin();
     check(e.commit(a,0,1,1,2)&&e.commit(b,2,3,3,4),"disjoint write sets");
 }
+template<bool H>void concurrent_oracle(){
+    Engine<H> e(4,2);
+    std::atomic<bool> done{false};
+    std::barrier gate(3);
+    std::thread writer([&]{
+        gate.arrive_and_wait();
+        for(U t=1;t<=2048;++t){
+            auto s=e.begin();check(s.ts()==t-1,"single writer timestamp");
+            check(e.commit(s,0,initial-t,1,initial+t),"single writer commit");
+        }
+        done.store(true,std::memory_order_release);
+    });
+    std::thread collector([&]{
+        gate.arrive_and_wait();
+        do{e.gc();std::this_thread::yield();}while(!done.load(std::memory_order_acquire));
+    });
+    {
+        auto pinned=e.begin();
+        check(pinned.ts()==0,"pinned initial");
+        gate.arrive_and_wait();
+        do{
+            auto s=e.begin();
+            check(e.read(s,0)[0]==initial-s.ts()&&e.read(s,1)[0]==initial+s.ts(),"concurrent exact snapshot oracle");
+            check(e.read(pinned,0)[0]==initial&&e.read(pinned,1)[0]==initial,"concurrent pinned snapshot");
+            std::this_thread::yield();
+        }while(!done.load(std::memory_order_acquire));
+        writer.join();collector.join();
+    }
+    e.gc();check(e.bytes()==4*sizeof(Version),"concurrent final GC");
+}
 struct Result{U commits=0,aborts=0,reads=0,checksum=0;std::vector<U> lat,abort_lat;std::vector<int64_t> delta;};
 template<bool H>void benchmark(Sz keys,Sz shards,Sz writers,Sz readers,Sz ops,Sz hold,Sz hot,Sz gc_us,U seed){
     Engine<H> e(keys,shards);
@@ -227,7 +258,7 @@ template<bool H>void benchmark(Sz keys,Sz shards,Sz writers,Sz readers,Sz ops,Sz
     std::cout<<commits<<','<<aborts<<','<<reads<<','<<commits/sec<<','<<reads/sec<<','<<(commits+reads)/sec<<','<<pct(wl,990)<<','<<pct(al,990)<<','<<pct(rl,990)<<','<<wl.size()<<','<<al.size()<<','<<rl.size()<<','<<gc_lat.size()<<','<<pct(gc_lat,990)<<','<<before<<','<<peak<<','<<after<<','<<usage.ru_maxrss<<'\n';
 }
 int main(int argc,char** argv)try{
-    if(argc==2&&std::string(argv[1])=="--self-test"){self_test<false>();self_test<true>();std::cout<<"PASS SI conflict, atomic abort, pinned snapshots and reclamation\n";return 0;}
+    if(argc==2&&std::string(argv[1])=="--self-test"){self_test<false>();self_test<true>();concurrent_oracle<false>();concurrent_oracle<true>();std::cout<<"PASS SI conflict, atomic abort, concurrent exact snapshots and reclamation\n";return 0;}
     check(argc==11,"mode keys shards writers readers ops hold hot gc_us seed");
     std::string mode=argv[1];
     Sz k=std::stoull(argv[2]),s=std::stoull(argv[3]),w=std::stoull(argv[4]),r=std::stoull(argv[5]),o=std::stoull(argv[6]),h=std::stoull(argv[7]),hot=std::stoull(argv[8]),g=std::stoull(argv[9]);U seed=std::stoull(argv[10]);
