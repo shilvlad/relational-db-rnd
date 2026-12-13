@@ -1,5 +1,10 @@
 name: RDB kernel
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'kernel/**'
+      - '.github/workflows/kernel.yml'
   pull_request:
     paths:
       - 'kernel/**'
