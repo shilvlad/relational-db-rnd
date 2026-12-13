@@ -18,6 +18,7 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
+#include <utility>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -198,6 +199,21 @@ void crash_fixture(const std::filesystem::path& path,const std::string& stage){
     std::cout<<"READY\n"<<std::flush;
     for(;;)::pause();
 }
+void live_crash(const std::filesystem::path& path,const std::string& mode){
+    check(mode=="sync"||mode=="group"||mode=="adaptive","bad crash policy");
+    Log log(path,8,mode,mode=="sync"?1:16,100);
+    std::mutex output;
+    std::vector<std::thread> clients;
+    for(Sz c=0;c<4;++c)clients.emplace_back([&,c]{
+        for(U i=0;;++i){
+            U id=4*i+c+1;Sz a=c,b=c+4;
+            U lsn=log.submit(id,a,b);
+            std::lock_guard g(output);
+            std::cout<<"ACK "<<id<<' '<<lsn<<'\n'<<std::flush;
+        }
+    });
+    for(auto& t:clients)t.join();
+}
 int main(int argc,char** argv)try{
     if(argc==2&&std::string(argv[1])=="--self-test"){
         const std::string s="123456789";check(crc32c(reinterpret_cast<const uint8_t*>(s.data()),s.size())==0xe3069283,"CRC32C check vector");
@@ -206,6 +222,7 @@ int main(int argc,char** argv)try{
     if(argc==3&&std::string(argv[1])=="recover"){
         auto r=recover(argv[2]);std::cout<<r.count<<','<<r.tail<<','<<checksum(r.balances)<<'\n';return 0;
     }
+    if(argc==4&&std::string(argv[1])=="live-crash"){live_crash(argv[2],argv[3]);return 0;}
     if(argc==4&&std::string(argv[1])=="crash"){crash_fixture(argv[2],argv[3]);return 0;}
     check(argc==9,"mode path clients ops keys batch wait_us seed");
     benchmark(argv[1],argv[2],std::stoull(argv[3]),std::stoull(argv[4]),std::stoull(argv[5]),std::stoull(argv[6]),std::stoull(argv[7]),std::stoull(argv[8]));
