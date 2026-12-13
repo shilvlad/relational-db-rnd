@@ -1,0 +1,44 @@
+name: PostgreSQL concurrent comparison
+on:
+  pull_request:
+    paths:
+      - 'benchmarks/postgresql/**'
+      - '.github/workflows/pg-concurrent.yml'
+      - 'kernel/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  concurrent-sql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S kernel -B build/kernel -DCMAKE_BUILD_TYPE=Release && cmake --build build/kernel -j2
+      - name: Start isolated PostgreSQL 16
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-16 postgresql-client-16 libpq-dev
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          mkdir -p "$RUNNER_TEMP/pg-socket"
+          initdb -D "$RUNNER_TEMP/rdb-pg" -A trust --no-locale
+          pg_ctl -D "$RUNNER_TEMP/rdb-pg" -l "$RUNNER_TEMP/rdb-pg.log" -o "-h '' -k $RUNNER_TEMP/pg-socket -p 55432" -w start
+          echo "PGHOST=$RUNNER_TEMP/pg-socket" >> "$GITHUB_ENV"
+          echo "PGPORT=55432" >> "$GITHUB_ENV"
+          echo "PGDATABASE=postgres" >> "$GITHUB_ENV"
+      - name: Build concurrent driver
+        run: g++ -std=c++20 -O3 -Wall -Wextra -Werror -pthread -Ikernel/include -I"$(pg_config --includedir)" benchmarks/postgresql/concurrent.cpp build/kernel/librdb.a -L"$(pg_config --libdir)" -lpq -o build/concurrent
+      - name: Run matched concurrent matrix
+        run: python3 benchmarks/postgresql/concurrent.py --binary build/concurrent --clients 1,2,4,8,16,32 --hot 0,50 --writes 20,100 --keys 512 --ops 64 --trials 2 --delay-us 0,100 --out results/pg-concurrent
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pg-concurrent-comparison
+          path: results/pg-concurrent/
+      - name: Stop isolated PostgreSQL
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/rdb-pg/postmaster.pid" ]; then
+            /usr/lib/postgresql/16/bin/pg_ctl -D "$RUNNER_TEMP/rdb-pg" -m fast -w stop
+          fi
