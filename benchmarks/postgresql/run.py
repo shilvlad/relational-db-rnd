@@ -178,6 +178,7 @@ def main():
                     pid=c.p.pid if kind=="rdb" else int(c.run("SELECT pg_backend_pid();",True)[0]) if a.local_pg_process else None
                     before=process_sample(pid) if pid else None
                     wal_before=wal_position(c) if kind=="pg" else None
+                    rdb_before=json.loads(c.run(".metrics")) if kind=="rdb" else None
                     for name,i,k,b,v,k2 in trace:
                         statements,expected,apply=operation(name,i,k,b,v,k2,a.rows,accounts,orders)
                         start=time.perf_counter_ns()
@@ -190,6 +191,9 @@ def main():
                         if apply:apply()
                         raw.append({"engine":kind,"trial":trial,"workload":name,"operation":i,"latency_ns":elapsed,"statements":len(statements),"write":int(apply is not None)})
                     wal_after=wal_position(c) if kind=="pg" else None
+                    if rdb_before is not None:
+                        end=json.loads(c.run(".metrics"))
+                        meta.setdefault("rdb_wal",[]).append({"trial":trial,**{k:end[k]-rdb_before[k] for k in end}})
                     after=process_sample(pid) if pid else None
                     if before and after:meta["process_metrics"].append({"trial":trial,"engine":kind,"cpu_seconds":(after["cpu_ticks"]-before["cpu_ticks"])/meta["clock_ticks_per_second"],"peak_rss_kib":after["peak_rss_kib"],"rss_kib":after["rss_kib"]})
                     if wal_before is not None:meta["pg_wal"].append({"trial":trial,"cluster_wal_insert_bytes":wal_after-wal_before})
