@@ -283,8 +283,10 @@ public:
             if(s.tail){
                 U length=s.valid_bytes;
                 if(::ftruncate(file->fd,static_cast<off_t>(length)))io_error("truncate tail");
-                sync_fd(file->fd);
             }
+            // A complete unacknowledged suffix can survive process death in cache.
+            // Sync recovered state before allowing any new snapshot to observe it.
+            sync_fd(file->fd);
             for(Sz k=0;k<keys;++k)rows.emplace_back(k,s.balances[k],published);
             if(::unlink(temp.c_str())&&errno!=ENOENT)io_error("remove stale checkpoint");
             sync_dir(dir);
@@ -321,6 +323,7 @@ void test(const std::filesystem::path& dir){
             auto t=e.begin();t.write(0,7);t.write(0,9);t.write(7,11);
             check(t.read(0)==9&&t.read(7)==11&&pinned.read(0)==initial,"read own writes / isolation");
             t.rollback();check(e.lsn()==0,"rollback advanced LSN");
+            bool rejected=false;try{(void)t.read(0);}catch(const std::runtime_error&){rejected=true;}check(rejected,"closed transaction accepted read");
         }
         {auto t=e.begin();t.write(2,8);} // implicit rollback
         {auto t=e.begin();check(t.read(2)==initial,"implicit rollback");auto c=t.commit();check(c.ok&&c.lsn==0,"read-only commit");}
