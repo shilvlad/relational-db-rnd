@@ -1,0 +1,55 @@
+name: EXP-002 concurrent
+on:
+  pull_request:
+    paths:
+      - 'experiments/exp002/v4/**'
+      - '.github/workflows/exp002-v4.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 experiments/exp002/v4/run.py --keys 1024 --shards 1,8 --writers 1,2,4 --readers 2 --ops 20000 --holds 1,128 --hot 0,50 --trials 3 --out results/exp002-v4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exp002-v4-pilot
+          path: |
+            results/exp002-v4/*.csv
+            results/exp002-v4/environment.json
+  tsan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - run: python3 experiments/exp002/v4/run.py --keys 64 --shards 1,8 --writers 2 --readers 2 --ops 1024 --holds 1,128 --hot 0,100 --trials 1 --sanitizer thread --out results/exp002-v4-tsan
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exp002-v4-tsan
+          path: |
+            results/exp002-v4-tsan/*.csv
+            results/exp002-v4-tsan/environment.json
+  asan-ubsan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ASAN_OPTIONS: halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 experiments/exp002/v4/run.py --keys 64 --shards 1,8 --writers 2 --readers 2 --ops 1024 --holds 1,128 --hot 0,100 --trials 1 --sanitizer address --out results/exp002-v4-asan
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exp002-v4-asan
+          path: |
+            results/exp002-v4-asan/*.csv
+            results/exp002-v4-asan/environment.json
