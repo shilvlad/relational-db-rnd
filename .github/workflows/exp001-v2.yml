@@ -1,0 +1,41 @@
+name: EXP-001 v2
+on:
+  pull_request:
+    paths:
+      - 'experiments/exp001/v2/**'
+      - '.github/workflows/exp001-v2.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  correctness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 experiments/exp001/v2/run.py --workers 1,2 --keys 1024 --write-pct 0,20,100 --ops 1024 --trials 1 --verify --out results/v2-check
+      - run: python3 experiments/exp001/v2/run.py --workers 1 --keys 4096 --workloads uniform,local --ops 4096 --trials 1 --pin --verify --out results/v2-pin
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-correctness
+          path: |
+            results/v2-*/*.csv
+            results/v2-*/environment.json
+  tsan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      # TSan shadow-memory mapping requires a compatible ASLR layout on current Linux runners.
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - run: python3 experiments/exp001/v2/run.py --workers 2 --keys 64 --workloads uniform,hot --write-pct 20,100 --ops 512 --trials 1 --verify --tsan --out results/v2-tsan
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v2-tsan
+          path: |
+            results/v2-tsan/*.csv
+            results/v2-tsan/environment.json
