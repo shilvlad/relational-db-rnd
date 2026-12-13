@@ -1,5 +1,7 @@
 #include "rdb/sql.hpp"
 #include <algorithm>
+#include <unordered_map>
+#include <type_traits>
 #include <chrono>
 #include <bit>
 #include <limits>
@@ -34,7 +36,7 @@ struct Parser{
                 if(i<s.size()&&(s[i]=='='||(c=='<'&&s[i]=='>')))t+=s[i++];
                 require(t!="!","invalid operator");tokens.push_back(std::move(t));
             }
-            else if(std::string_view("(),=*;").find(c)!=std::string_view::npos){tokens.emplace_back(1,c);++i;}
+            else if(std::string_view("(),=*;.").find(c)!=std::string_view::npos){tokens.emplace_back(1,c);++i;}
             else throw std::runtime_error("unsupported SQL token");
         }
     }
@@ -42,6 +44,7 @@ struct Parser{
     void expect(std::string_view t){if(!take(t))throw std::runtime_error("expected "+std::string(t));}
     std::string next(){require(pos<tokens.size(),"unexpected end of SQL");return tokens[pos++];}
     std::string name(){auto t=next();require(!t.empty()&&alpha(t[0])&&t.size()<=63,"invalid identifier");return t;}
+    std::string reference(){auto n=name();if(take("."))n+="."+name();return n;}
     Value integer(){
         auto t=next();Value v=0;auto [p,ec]=std::from_chars(t.data(),t.data()+t.size(),v);
         require(ec==std::errc{}&&p==t.data()+t.size(),"invalid integer");return v;
@@ -58,6 +61,14 @@ struct Schema{
     std::vector<OrderedIndex> ordered;
     std::size_t index(const std::string& name)const{
         for(std::size_t i=0;i<columns.size();++i)if(columns[i].name==name)return i;
+        std::optional<std::size_t> found;
+        if(name.find('.')==std::string::npos)for(std::size_t i=0;i<columns.size();++i){
+            auto pos=columns[i].name.find('.');
+            if(pos!=std::string::npos&&columns[i].name.substr(pos+1)==name){
+                require(!found,"ambiguous column");found=i;
+            }
+        }
+        if(found)return *found;
         throw std::runtime_error("unknown column "+name);
     }
 };
@@ -175,7 +186,7 @@ Predicates predicates(Parser& p,const Schema& s){
     Predicates out;
     if(!p.take("where"))return out;
     do{
-        auto col=s.index(p.name());auto c=s.columns[col];c.notnull=false;
+        auto col=s.index(p.reference());auto c=s.columns[col];c.notnull=false;
         if(p.take("is")){bool neg=p.take("not");p.expect("null");out.push_back({col,neg?"is not null":"is null",{}});}
         else{
             auto op=p.next();require(op=="="||op=="<"||op==">"||op=="<="||op==">="||op=="<>"||op=="!=","unsupported comparison");
@@ -354,7 +365,7 @@ std::string wide_text(Wide n){
     if(neg)out+='-';
     std::reverse(out.begin(),out.end());return out;
 }
-// Exact sum and rational AVG ordering: at most 65536 signed int64 inputs,
+// Exact sum and rational AVG ordering: at most 65536 signed int64 inputs, including joins,
 // so sums and cross-products fit in signed 128-bit arithmetic.
 struct Acc{
     std::uint64_t count=0;Wide sum=0;Field extreme;
@@ -394,6 +405,75 @@ std::string format_result(const ResultValue& v){
     return (neg&&scaled?"-":"")+out+"."+frac;
 }
 struct Sort{std::size_t col;bool desc;bool nulls_first;};
+enum class JoinKind{nested,index,hash};
+struct Join{
+    std::string left,right,left_alias,right_alias;
+    Schema ls,rs;
+    std::size_t lc=0,rc=0;
+    bool outer=false;
+    JoinKind kind=JoinKind::hash;
+};
+struct JoinStats{std::size_t left_rows=0,right_rows=0,comparisons=0,probes=0,index_entries=0,joined=0;};
+constexpr std::size_t join_row_limit=65536,join_work_limit=20000000,join_bytes_limit=128*1024*1024;
+bool numeric(Type t){return t==Type::integer||t==Type::bigint;}
+bool indexed_join(const Schema& s,std::size_t col){
+    if(col==s.pk||!s.columns[col].index_name.empty())return true;
+    return std::any_of(s.ordered.begin(),s.ordered.end(),[&](const auto& idx){return idx.cols.front()==col;});
+}
+std::string join_name(JoinKind k){return k==JoinKind::nested?"Nested Loop":k==JoinKind::index?"Index Nested Loop":"Hash";}
+struct FieldHash{
+    std::size_t operator()(const Field& f)const{
+        return std::visit([](const auto& v)->std::size_t{
+            using T=std::decay_t<decltype(v)>;
+            if constexpr(std::is_same_v<T,std::monostate>)return 0;
+            else return std::hash<T>{}(v);
+        },f)^f.index();
+    }
+};
+std::map<Value,Row> join_rows(Engine::Transaction& tx,const Join& j,const Predicates& filters,JoinStats& stats){
+    auto left=select_rows(tx,j.left,j.ls,{},Plan{});
+    stats.left_rows=left.size();
+    std::map<Value,Row> right;
+    std::unordered_map<Field,std::vector<const Row*>,FieldHash> hash;
+    if(j.kind!=JoinKind::index){
+        right=select_rows(tx,j.right,j.rs,{},Plan{});stats.right_rows=right.size();
+        if(j.kind==JoinKind::hash)for(const auto& [id,row]:right){(void)id;if(!is_null(row[j.rc]))hash[row[j.rc]].push_back(&row);}
+    }
+    std::map<Value,Row> result;std::size_t bytes=0;
+    auto emit=[&](const Row& a,const Row* b){
+        require(stats.joined<join_row_limit,"join output row limit");++stats.joined;
+        Row row=a;
+        if(b)row.insert(row.end(),b->begin(),b->end());else row.resize(a.size()+j.rs.columns.size());
+        if(!matches(row,filters))return;
+        bytes+=row.size()*sizeof(Field);for(const auto& f:row)if(auto v=std::get_if<std::string>(&f))bytes+=v->size();
+        require(bytes<=join_bytes_limit,"join materialization byte limit");
+        result.emplace(static_cast<Value>(stats.joined),std::move(row));
+    };
+    for(const auto& [id,a]:left){
+        (void)id;const auto& v=a[j.lc];bool matched=false;
+        if(!is_null(v)){
+            if(j.kind==JoinKind::nested){
+                for(const auto& [rid,b]:right){
+                    (void)rid;require(++stats.comparisons<=join_work_limit,"nested join comparison limit");
+                    if(!is_null(b[j.rc])&&v==b[j.rc]){matched=true;emit(a,&b);}
+                }
+            }else if(j.kind==JoinKind::hash){
+                ++stats.probes;auto i=hash.find(v);
+                if(i!=hash.end())for(auto* b:i->second){matched=true;emit(a,b);}
+            }else{
+                ++stats.probes;Predicates eq{{j.rc,"=",v}};
+                auto path=plan(j.rs,eq);require(path.access!=Access::full,"join index unavailable");
+                ScanStats scan;auto hits=select_rows(tx,j.right,j.rs,eq,path,&scan);
+                stats.right_rows+=scan.visited;stats.index_entries+=scan.index_entries;
+                for(const auto& [rid,b]:hits){(void)rid;matched=true;emit(a,&b);}
+            }
+        }
+        if(j.outer&&!matched)emit(a,nullptr);
+    }
+    return result;
+}
+std::string unqualified(const std::string& n){auto i=n.find('.');return i==std::string::npos?n:n.substr(i+1);}
+
 std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,bool analyze){
     bool all=p.take("*");std::vector<RawProjection> raw;
     if(!all){
@@ -402,26 +482,51 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
             if(p.take("(")){
                 item.agg=aggregate(name);require(item.agg!=Agg::none,"unsupported aggregate");
                 item.star=p.take("*");require(!item.star||item.agg==Agg::count,"only COUNT accepts *");
-                if(!item.star)item.col=p.name();
+                if(!item.star)item.col=p.reference();
                 p.expect(")");
-            }else item.col=name;
+            }else{item.col=name;if(p.take("."))item.col+="."+p.name();}
             if(p.take("as"))item.alias=p.name();
             raw.push_back(std::move(item));require(raw.size()<=64,"projection limit");
         }while(p.take(","));
     }
     p.expect("from");auto t=p.name();auto s=schema(tx,t);
+    std::string alias=t;if(p.take("as"))alias=p.name();
+    std::optional<Join> join;
+    bool outer=p.take("left");if(outer)p.take("outer");
+    bool inner=!outer&&p.take("inner");
+    if(outer||inner||(p.pos<p.tokens.size()&&p.tokens[p.pos]=="join")){
+        p.expect("join");auto rt=p.name();auto rs=schema(tx,rt);auto ra=rt;if(p.take("as"))ra=p.name();
+        require(alias!=ra,"duplicate table alias");
+        Join j;j.left=t;j.right=rt;j.left_alias=alias;j.right_alias=ra;j.ls=s;j.rs=rs;j.outer=outer;
+        for(auto& c:s.columns)c.name=alias+"."+c.name;
+        for(auto c:rs.columns){c.name=ra+"."+c.name;if(outer)c.notnull=false;s.columns.push_back(std::move(c));}
+        p.expect("on");auto x=s.index(p.reference());p.expect("=");auto y=s.index(p.reference());
+        auto width=j.ls.columns.size();require((x<width)!=(y<width),"JOIN ON must connect opposite tables");
+        if(x>=width)std::swap(x,y);
+        j.lc=x;j.rc=y-width;
+        auto lt=j.ls.columns[j.lc].type,rtype=j.rs.columns[j.rc].type;
+        require(lt==rtype||(numeric(lt)&&numeric(rtype)),"incompatible join column types");
+        j.kind=indexed_join(j.rs,j.rc)?JoinKind::index:JoinKind::hash;
+        if(p.take("using")){
+            if(p.take("nested"))j.kind=JoinKind::nested;
+            else if(p.take("hash"))j.kind=JoinKind::hash;
+            else{p.expect("index");j.kind=JoinKind::index;}
+        }
+        require(j.kind!=JoinKind::index||indexed_join(j.rs,j.rc),"right join column requires index");
+        join=std::move(j);
+    }else{for(auto& c:s.columns)c.name=alias+"."+c.name;}
     std::vector<Projection> proj;
-    if(all)for(std::size_t i=0;i<s.columns.size();++i)proj.push_back({Agg::none,i,false,s.columns[i].name});
+    if(all)for(std::size_t i=0;i<s.columns.size();++i)proj.push_back({Agg::none,i,false,unqualified(s.columns[i].name)});
     else for(const auto& item:raw){
         auto col=item.star?no_col:s.index(item.col);
         if(item.agg==Agg::sum||item.agg==Agg::avg)require(s.columns[col].type==Type::integer||s.columns[col].type==Type::bigint,"SUM/AVG require numeric column");
-        std::string label=item.alias.empty()?(item.agg==Agg::none?item.col:agg_name(item.agg)):item.alias;
+        std::string label=item.alias.empty()?(item.agg==Agg::none?unqualified(item.col):agg_name(item.agg)):item.alias;
         proj.push_back({item.agg,col,item.star,std::move(label)});
     }
     auto filters=predicates(p,s);
     std::vector<std::size_t> groups;
     if(p.take("group")){
-        p.expect("by");do{auto i=s.index(p.name());require(std::find(groups.begin(),groups.end(),i)==groups.end(),"duplicate GROUP BY column");groups.push_back(i);}while(p.take(","));
+        p.expect("by");do{auto i=s.index(p.reference());require(std::find(groups.begin(),groups.end(),i)==groups.end(),"duplicate GROUP BY column");groups.push_back(i);}while(p.take(","));
     }
     bool grouped=!groups.empty()||std::any_of(proj.begin(),proj.end(),[](const auto& x){return x.agg!=Agg::none;});
     if(grouped)for(const auto& x:proj)if(x.agg==Agg::none)require(std::find(groups.begin(),groups.end(),x.col)!=groups.end(),"nonaggregate column must be grouped");
@@ -429,8 +534,9 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
     if(p.take("order")){
         p.expect("by");
         do{
-            auto name=p.name();std::size_t i=no_col;
-            for(std::size_t j=0;j<proj.size();++j)if(proj[j].label==name){require(i==no_col,"ambiguous ORDER BY label");i=j;}
+            auto name=p.reference();std::size_t i=no_col;
+            std::optional<std::size_t> qualified;if(name.find('.')!=std::string::npos)qualified=s.index(name);
+            for(std::size_t j=0;j<proj.size();++j)if(qualified?(proj[j].agg==Agg::none&&proj[j].col==*qualified):proj[j].label==name){require(i==no_col,"ambiguous ORDER BY label");i=j;}
             require(i!=no_col,"ORDER BY requires projected column or alias");
             bool desc=p.take("desc");if(!desc)p.take("asc");
             bool first=desc;
@@ -441,9 +547,9 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
     std::size_t limit=std::numeric_limits<std::size_t>::max(),offset=0;
     if(p.take("limit")){auto n=p.integer();require(n>=0,"negative LIMIT");limit=static_cast<std::size_t>(n);}
     if(p.take("offset")){auto n=p.integer();require(n>=0,"negative OFFSET");offset=static_cast<std::size_t>(n);}
-    p.end();auto chosen=plan(s,filters);
+    p.end();auto chosen=join?Plan{}:plan(s,filters);
     bool index_order=false,reverse=false;
-    if(!grouped&&!sorts.empty()&&chosen.access!=Access::empty&&chosen.access!=Access::primary){
+    if(!join&&!grouped&&!sorts.empty()&&chosen.access!=Access::empty&&chosen.access!=Access::primary){
         Plan best;bool found=false;
         for(std::size_t i=0;i<s.ordered.size();++i){
             auto candidate=bounds(s,filters,i);
@@ -461,13 +567,13 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
         }
         if(found){chosen=std::move(best);index_order=true;}
     }
-    auto description=explain(s,filters,chosen);
+    auto description=join?join_name(join->kind)+(join->outer?" Left Join":" Inner Join"):explain(s,filters,chosen);
     if(grouped)description+="\nAggregate";
     if(index_order)description+=reverse?"\nIndex Order DESC":"\nIndex Order ASC";
     else if(!sorts.empty())description+="\nSort";
     if(limit!=std::numeric_limits<std::size_t>::max()||offset)description+="\nLimit/Offset";
     if(explaining&&!analyze)return description;
-    auto start=std::chrono::steady_clock::now();ScanStats stats;
+    auto start=std::chrono::steady_clock::now();ScanStats stats;JoinStats js;
     std::map<Value,Row> rows;
     std::vector<Result> result;
     std::size_t matched=0;
@@ -477,7 +583,9 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
         auto ordered=ordered_rows(tx,t,s,filters,chosen,reverse,cap,&stats);matched=ordered.size();
         for(const auto& [pk,row]:ordered){(void)pk;Result r;for(const auto& x:proj)r.push_back({row[x.col],0,0});result.push_back(std::move(r));}
     }else{
-        rows=select_rows(tx,t,s,filters,chosen,&stats);matched=rows.size();
+        if(join){rows=join_rows(tx,*join,filters,js);stats.visited=js.left_rows+js.right_rows;stats.index_entries=js.index_entries;}
+        else rows=select_rows(tx,t,s,filters,chosen,&stats);
+        matched=rows.size();
     }
     if(index_order){}
     else if(!grouped){
@@ -517,7 +625,7 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
     auto begin=std::min(offset,result.size());auto count=std::min(limit,result.size()-begin);
     if(analyze){
         auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
-        std::ostringstream o;o<<description<<"\nrows_visited="<<stats.visited<<"\nindex_entries="<<stats.index_entries<<"\nrows_matched="<<matched<<"\nrows_before_limit="<<result.size()<<"\nrows_returned="<<count<<"\nexecution_ns="<<elapsed;if(index_order&&limit!=std::numeric_limits<std::size_t>::max())o<<"\nlimit_pushdown=true";return o.str();
+        std::ostringstream o;o<<description<<"\nrows_visited="<<stats.visited<<"\nindex_entries="<<stats.index_entries<<"\nrows_matched="<<matched<<"\nrows_before_limit="<<result.size()<<"\nrows_returned="<<count<<"\nexecution_ns="<<elapsed;if(index_order&&limit!=std::numeric_limits<std::size_t>::max())o<<"\nlimit_pushdown=true";if(join)o<<"\nleft_rows="<<js.left_rows<<"\nright_rows_visited="<<js.right_rows<<"\njoin_comparisons="<<js.comparisons<<"\njoin_probes="<<js.probes<<"\njoined_rows="<<js.joined;return o.str();
     }
     std::ostringstream o;
     for(std::size_t i=0;i<proj.size();++i){if(i)o<<'\t';o<<proj[i].label;}o<<'\n';

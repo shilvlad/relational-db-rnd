@@ -300,6 +300,64 @@ void ordered_indexes(){
         check(s.execute("SHOW INDEXES FROM nums;").find("bucket_n\tbucket,n")!=std::string::npos,"composite catalog");
     }
 }
+void joins(){
+    Temp d;
+    {
+        Engine e(d.path,{8,50,8});Session a(e),b(e);
+        a.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, region BIGINT, name TEXT);");
+        a.execute("CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT, amount BIGINT);");
+        a.execute("BEGIN;");
+        a.execute("INSERT INTO customers VALUES (1, 7, 'a');");
+        a.execute("INSERT INTO customers VALUES (2, 7, 'b');");
+        a.execute("INSERT INTO customers VALUES (3, NULL, 'c');");
+        a.execute("INSERT INTO customers VALUES (4, 9, 'd');");
+        a.execute("INSERT INTO orders VALUES (10, 1, 100);");
+        a.execute("INSERT INTO orders VALUES (11, 1, 200);");
+        a.execute("INSERT INTO orders VALUES (12, 2, NULL);");
+        a.execute("INSERT INTO orders VALUES (13, NULL, 400);");
+        a.execute("INSERT INTO orders VALUES (14, 99, 500);");
+        a.execute("COMMIT;");
+        auto base=std::string("SELECT c.id AS cid, o.id AS oid, o.amount FROM customers AS c LEFT JOIN orders AS o ON c.id = o.customer");
+        auto suffix=std::string(" ORDER BY cid, oid;");
+        auto expected="cid\toid\tamount\n1\t10\t100\n1\t11\t200\n2\t12\tNULL\n3\tNULL\tNULL\n4\tNULL\tNULL\n(5 rows)";
+        check(a.execute(base+" USING nested"+suffix)==expected,"nested outer");
+        check(a.execute(base+" USING hash"+suffix)==expected,"hash outer");
+        fails([&]{a.execute(base+" USING index"+suffix);});
+        a.execute("CREATE INDEX order_customer ON orders (customer, amount);");
+        check(a.execute(base+" USING index"+suffix)==expected&&a.execute(base+suffix)==expected,"indexed outer");
+        auto aggregate=std::string("SELECT c.id AS cid, COUNT(*) AS n, COUNT(o.id) AS orders, SUM(o.amount) AS total FROM customers AS c LEFT JOIN orders AS o ON o.customer = c.id");
+        auto aggsuffix=std::string(" GROUP BY c.id ORDER BY cid;");
+        auto aggres="cid\tn\torders\ttotal\n1\t2\t2\t300\n2\t1\t1\tNULL\n3\t1\t0\tNULL\n4\t1\t0\tNULL\n(4 rows)";
+        for(auto method:{"nested","hash","index"})check(a.execute(aggregate+" USING "+method+aggsuffix)==aggres,"join aggregate equivalence");
+        auto inner=std::string("SELECT o.id AS oid, c.name FROM orders AS o INNER JOIN customers AS c ON o.customer = c.id");
+        auto innerres="oid\tname\n10\t'a'\n11\t'a'\n12\t'b'\n(3 rows)";
+        for(auto method:{"nested","hash","index"})check(a.execute(inner+" USING "+method+" ORDER BY oid;")==innerres,"inner PK join");
+        check(a.execute(base+" WHERE o.id IS NULL"+suffix)=="cid\toid\tamount\n3\tNULL\tNULL\n4\tNULL\tNULL\n(2 rows)","outer postfilter");
+        check(a.execute(base+" WHERE o.amount >= 150"+suffix)=="cid\toid\tamount\n1\t11\t200\n(1 rows)","outer where not ON");
+        check(a.execute("SELECT COUNT(*) FROM customers AS c JOIN customers AS d ON c.region = d.region USING hash;")=="count\n5\n(1 rows)","self join duplicate and NULL");
+        check(a.execute("SELECT COUNT(*) FROM customers AS c JOIN customers AS d ON c.name = d.name USING hash;")=="count\n4\n(1 rows)","text hash");
+        fails([&]{a.execute("SELECT id FROM customers AS c JOIN orders AS o ON c.id = o.customer;");});
+        fails([&]{a.execute("SELECT c.id FROM customers AS c JOIN orders AS o ON c.id = c.region;");});
+        fails([&]{a.execute("SELECT c.id FROM customers AS c JOIN orders AS o ON c.name = o.customer;");});
+        check(a.execute("SELECT customers.id FROM customers WHERE customers.id = 1;")=="id\n1\n(1 rows)","qualified single table");
+        auto nested=a.execute("EXPLAIN ANALYZE "+base+" USING nested"+suffix);
+        check(nested.find("Nested Loop Left Join")==0&&nested.find("join_comparisons=20")!=std::string::npos,"nested counts");
+        auto hash=a.execute("EXPLAIN ANALYZE "+base+" USING hash"+suffix);
+        check(hash.find("Hash Left Join")==0&&hash.find("join_probes=4")!=std::string::npos,"hash counts");
+        auto indexed=a.execute("EXPLAIN ANALYZE "+base+" USING index"+suffix);
+        check(indexed.find("Index Nested Loop Left Join")==0&&indexed.find("right_rows_visited=3")!=std::string::npos,"index counts");
+        b.execute("BEGIN;");a.execute("INSERT INTO orders VALUES (15, 3, 900);");
+        check(b.execute(base+suffix)==expected,"join old snapshot");b.execute("ROLLBACK;");
+        a.execute("BEGIN;");a.execute("DELETE FROM orders WHERE id = 15;");
+        check(a.execute(base+suffix)==expected,"join local deletion");a.execute("ROLLBACK;");
+        a.execute("CREATE TABLE empty (id INTEGER PRIMARY KEY);");
+        check(a.execute("SELECT COUNT(*) FROM customers AS c LEFT JOIN empty AS e ON c.id = e.id;")=="count\n4\n(1 rows)","empty right");
+    }
+    {
+        Engine e(d.path);Session s(e);
+        check(s.execute("SELECT COUNT(*) FROM orders AS o JOIN customers AS c ON o.customer = c.id;")=="count\n4\n(1 rows)","join restart");
+    }
+}
 void concurrent(){
     Temp d;std::vector<std::vector<unsigned>> totals(4,std::vector<unsigned>(16));
     {
@@ -324,4 +382,4 @@ void concurrent(){
     {Engine e(d.path);auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"concurrent replay");}}
 }
 }
-int main(){try{dynamic_keys();sql();typed();indexes();queries();legacy_indexes();ordered_indexes();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{dynamic_keys();sql();typed();indexes();queries();legacy_indexes();ordered_indexes();joins();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
