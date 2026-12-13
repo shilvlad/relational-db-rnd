@@ -28,6 +28,11 @@ struct Parser{
                 while(i<s.size()){char q=s[i++];if(q=='\''){if(i<s.size()&&s[i]=='\''){++i;t+=q;}else{closed=true;break;}}else t+=q;}
                 require(closed,"unterminated string");tokens.push_back(std::move(t));
             }
+            else if(c=='<'||c=='>'||c=='!'){
+                std::string t(1,c);++i;
+                if(i<s.size()&&(s[i]=='='||(c=='<'&&s[i]=='>')))t+=s[i++];
+                require(t!="!","invalid operator");tokens.push_back(std::move(t));
+            }
             else if(std::string_view("(),=*;").find(c)!=std::string_view::npos){tokens.emplace_back(1,c);++i;}
             else throw std::runtime_error("unsupported SQL token");
         }
@@ -45,7 +50,7 @@ struct Parser{
 enum class Type:unsigned char{bigint=1,integer=2,boolean=3,text=4};
 using Field=std::variant<std::monostate,Value,bool,std::string>;
 using Row=std::vector<Field>;
-struct Column{std::string name;Type type;bool pk=false,notnull=false;};
+struct Column{std::string name;Type type;bool pk=false,notnull=false;std::string index_name={};};
 struct Schema{
     std::vector<Column> columns;std::size_t pk=0;
     std::size_t index(const std::string& name)const{
@@ -63,21 +68,33 @@ struct Reader{
 };
 void validate_schema(Schema& s){
     require(!s.columns.empty()&&s.columns.size()<=max_columns,"column limit (1..32)");
-    std::set<std::string> names;unsigned pk=0;
+    std::set<std::string> names,indexes;unsigned pk=0;
     for(std::size_t i=0;i<s.columns.size();++i){
         auto& c=s.columns[i];require(!c.name.empty()&&c.name.size()<=63&&alpha(c.name[0])&&std::all_of(c.name.begin(),c.name.end(),[](char x){return alpha(x)||digit(x);})&&names.insert(c.name).second,"invalid or duplicate column");
         require(c.type>=Type::bigint&&c.type<=Type::text,"invalid type");
+        if(!c.index_name.empty())require(!c.pk&&c.type!=Type::text&&c.index_name.size()<=63&&alpha(c.index_name[0])&&std::all_of(c.index_name.begin(),c.index_name.end(),[](char x){return alpha(x)||digit(x);})&&indexes.insert(c.index_name).second,"invalid index descriptor");
         if(c.pk){require(c.type==Type::bigint||c.type==Type::integer,"PRIMARY KEY must be INTEGER or BIGINT");c.notnull=true;s.pk=i;++pk;}
     }
     require(pk==1,"exactly one PRIMARY KEY required");
 }
 Blob encode_schema(const Schema& s){
-    Blob b;append(b,1,1);append(b,s.columns.size(),1);
-    for(const auto& c:s.columns){append(b,c.name.size(),1);b+=c.name;append(b,static_cast<unsigned char>(c.type),1);append(b,(c.pk?1:0)|(c.notnull?2:0),1);}return b;
+    bool indexed=std::any_of(s.columns.begin(),s.columns.end(),[](const auto& c){return !c.index_name.empty();});
+    Blob b;append(b,indexed?2:1,1);append(b,s.columns.size(),1);
+    for(const auto& c:s.columns){
+        append(b,c.name.size(),1);b+=c.name;append(b,static_cast<unsigned char>(c.type),1);append(b,(c.pk?1:0)|(c.notnull?2:0),1);
+        if(indexed){append(b,c.index_name.size(),1);b+=c.index_name;}
+    }
+    require(b.size()<=max_blob_bytes,"schema too large");return b;
 }
 Schema decode_schema(const Blob& b){
-    Reader r{b};require(r.number(1)==1,"schema format");auto count=r.number(1);require(count>=1&&count<=max_columns,"invalid schema count");
-    Schema s;for(std::size_t i=0;i<count;++i){auto n=r.number(1);auto name=r.str(n);auto type=static_cast<Type>(r.number(1));auto flags=r.number(1);require(flags<=3&&(!(flags&1)||(flags&2)),"schema flags");s.columns.push_back({name,type,bool(flags&1),bool(flags&2)});}
+    Reader r{b};auto version=r.number(1);require(version==1||version==2,"schema format");auto count=r.number(1);require(count>=1&&count<=max_columns,"invalid schema count");
+    Schema s;for(std::size_t i=0;i<count;++i){
+        auto n=r.number(1);auto name=r.str(n);auto type=static_cast<Type>(r.number(1));auto flags=r.number(1);
+        require(flags<=3&&(!(flags&1)||(flags&2)),"schema flags");
+        Column c{name,type,bool(flags&1),bool(flags&2)};
+        if(version==2)c.index_name=r.str(r.number(1));
+        s.columns.push_back(std::move(c));
+    }
     r.end();validate_schema(s);return s;
 }
 void validate_field(const Column& c,const Field& f){
@@ -133,9 +150,105 @@ std::string catalog(const std::string& t){return "c:"+t;}
 std::string prefix(const std::string& t){return "r:"+t+":";}
 std::string key(const std::string& t,Value id){return prefix(t)+std::to_string(id);}
 Schema schema(Engine::Transaction& tx,const std::string& t){auto b=tx.read_blob(catalog(t));require(b.has_value(),"table does not exist");return decode_schema(*b);}
-Value where(Parser& p,const Schema& s){p.expect("where");p.expect(s.columns[s.pk].name);p.expect("=");return std::get<Value>(literal(p,s.columns[s.pk]));}
 Row stored_row(const Schema& s,const std::string& t,const std::string& k,const Blob& b){auto row=decode_row(s,b);require(key(t,std::get<Value>(row[s.pk]))==k,"stored primary key mismatch");return row;}
+struct Predicate{std::size_t col;std::string op;Field value;};
+using Predicates=std::vector<Predicate>;
+Predicates predicates(Parser& p,const Schema& s){
+    Predicates out;
+    if(!p.take("where"))return out;
+    do{
+        auto col=s.index(p.name());auto c=s.columns[col];c.notnull=false;
+        if(p.take("is")){bool neg=p.take("not");p.expect("null");out.push_back({col,neg?"is not null":"is null",{}});}
+        else{
+            auto op=p.next();require(op=="="||op=="<"||op==">"||op=="<="||op==">="||op=="<>"||op=="!=","unsupported comparison");
+            out.push_back({col,op,literal(p,c)});
+        }
+    }while(p.take("and"));
+    return out;
+}
+bool is_null(const Field& f){return std::holds_alternative<std::monostate>(f);}
+bool matches(const Row& row,const Predicates& filters){
+    for(const auto& f:filters){
+        const auto& v=row[f.col];
+        if(f.op=="is null"){if(!is_null(v))return false;continue;}
+        if(f.op=="is not null"){if(is_null(v))return false;continue;}
+        if(is_null(v)||is_null(f.value))return false;
+        bool ok=f.op=="="?v==f.value:f.op=="<"?v<f.value:f.op==">"?v>f.value:f.op=="<="?v<=f.value:f.op==">="?v>=f.value:v!=f.value;
+        if(!ok)return false;
+    }
+    return true;
+}
+std::string token(const Field& f){
+    if(is_null(f))return "n";
+    if(auto v=std::get_if<Value>(&f))return "i"+std::to_string(*v);
+    if(auto v=std::get_if<bool>(&f))return *v?"b1":"b0";
+    throw std::runtime_error("TEXT indexes not supported");
+}
+std::string idx_prefix(const Column& c,const Field& f){return "x:"+c.index_name+":"+token(f)+":";}
+std::string idx_key(const Column& c,const Field& f,Value pk){return idx_prefix(c,f)+std::to_string(pk);}
+void index_changes(BlobWrites& changes,const Schema& s,const Row* old,const Row* next){
+    for(std::size_t i=0;i<s.columns.size();++i){
+        const auto& c=s.columns[i];if(c.index_name.empty())continue;
+        if(old&&next&&(*old)[i]==(*next)[i])continue;
+        if(old)changes[idx_key(c,(*old)[i],std::get<Value>((*old)[s.pk]))]=std::nullopt;
+        if(next)changes[idx_key(c,(*next)[i],std::get<Value>((*next)[s.pk]))]=Blob{};
+    }
+}
+enum class Access{full,primary,secondary,empty};
+struct Plan{Access access=Access::full;std::size_t filter=0;};
+Plan plan(const Schema& s,const Predicates& filters){
+    for(std::size_t i=0;i<filters.size();++i){
+        const auto& f=filters[i];
+        if((f.op!="is null"&&f.op!="is not null"&&is_null(f.value))||(f.op=="is null"&&s.columns[f.col].notnull))return {Access::empty,i};
+    }
+    for(std::size_t i=0;i<filters.size();++i)if(filters[i].col==s.pk&&filters[i].op=="=")return {Access::primary,i};
+    for(std::size_t i=0;i<filters.size();++i){const auto& f=filters[i];if(!s.columns[f.col].index_name.empty()&&(f.op=="="||f.op=="is null"))return {Access::secondary,i};}
+    return {};
+}
+std::string explain(const Schema& s,const Predicates& filters,Plan p){
+    if(p.access==Access::empty)return "Empty Result";
+    if(p.access==Access::primary)return "Primary Key Lookup";
+    if(p.access==Access::secondary)return "Index Scan using "+s.columns[filters[p.filter].col].index_name;
+    return "Full Scan";
+}
+std::map<Value,Row> select_rows(Engine::Transaction& tx,const std::string& t,const Schema& s,const Predicates& filters,Plan p){
+    std::map<Value,Row> rows;
+    auto visit=[&](const std::string& k,const Blob& b){
+        auto row=stored_row(s,t,k,b);auto pk=std::get<Value>(row[s.pk]);if(matches(row,filters))rows.emplace(pk,std::move(row));
+    };
+    if(p.access==Access::primary){
+        auto k=key(t,std::get<Value>(filters[p.filter].value));if(auto b=tx.read_blob(k))visit(k,*b);
+    }else if(p.access==Access::secondary){
+        const auto& f=filters[p.filter];auto pr=idx_prefix(s.columns[f.col],f.value);
+        for(const auto& [ik,v]:tx.scan_blob(pr)){
+            require(v&&v->empty(),"invalid index value");Value id=0;
+            auto [end,ec]=std::from_chars(ik.data()+pr.size(),ik.data()+ik.size(),id);
+            require(ec==std::errc{}&&end==ik.data()+ik.size(),"invalid index key");
+            auto k=key(t,id);auto b=tx.read_blob(k);require(b.has_value(),"dangling index entry");
+            auto row=stored_row(s,t,k,*b);require(row[f.col]==f.value,"stale index entry");
+            if(matches(row,filters))rows.emplace(id,std::move(row));
+        }
+    }else if(p.access==Access::full){
+        for(const auto& [k,b]:tx.scan_blob(prefix(t)))visit(k,*b);
+    }
+    return rows;
+}
 std::string statement(Parser& p,Engine::Transaction& tx){
+    if(p.take("create")&&p.take("index")){
+        auto name=p.name();p.expect("on");auto t=p.name();auto s=schema(tx,t);
+        p.expect("(");auto i=s.index(p.name());p.expect(")");p.end();
+        auto& c=s.columns[i];require(!c.pk&&c.type!=Type::text&&c.index_name.empty(),"index requires unindexed non-PK INTEGER, BIGINT or BOOLEAN column");
+        require(!tx.read_blob("n:"+name),"index name already exists");
+        c.index_name=name;
+        BlobWrites changes;changes[catalog(t)]=encode_schema(s);changes["n:"+name]=t;
+        tx.watch_prefix(prefix(t)); // Reject phantoms and row changes since the DDL snapshot.
+        for(const auto& [k,b]:tx.scan_blob(prefix(t))){
+            auto row=stored_row(s,t,k,*b);changes[idx_key(c,row[i],std::get<Value>(row[s.pk]))]=Blob{};
+        }
+        tx.apply_blob(std::move(changes));return "CREATE INDEX";
+    }
+    // The failed CREATE INDEX lookahead may have consumed CREATE.
+    if(p.pos==1&&p.tokens[0]=="create")--p.pos;
     if(p.take("create")){
         p.expect("table");auto t=p.name();p.expect("(");Schema s;
         do{
@@ -153,29 +266,37 @@ std::string statement(Parser& p,Engine::Transaction& tx){
         else for(std::size_t i=0;i<s.columns.size();++i)cols.push_back(i);
         p.expect("values");p.expect("(");Row row(s.columns.size());
         for(std::size_t j=0;j<cols.size();++j){if(j)p.expect(",");row[cols[j]]=literal(p,s.columns[cols[j]]);}
-        p.expect(")");p.end();auto b=encode_row(s,row);auto k=key(t,std::get<Value>(row[s.pk]));require(!tx.read_blob(k),"duplicate primary key");tx.write_blob(k,std::move(b));return "INSERT 1";
+        p.expect(")");p.end();auto b=encode_row(s,row);auto k=key(t,std::get<Value>(row[s.pk]));require(!tx.read_blob(k),"duplicate primary key");
+        tx.watch_key(catalog(t));BlobWrites changes;changes[k]=std::move(b);index_changes(changes,s,nullptr,&row);tx.apply_blob(std::move(changes));return "INSERT 1";
     }
     if(p.take("update")){
         auto t=p.name();auto s=schema(tx,t);p.expect("set");std::map<std::size_t,Field> updates;
         do{auto i=s.index(p.name());require(i!=s.pk,"cannot update primary key");p.expect("=");auto v=literal(p,s.columns[i]);require(updates.emplace(i,std::move(v)).second,"duplicate assignment");}while(p.take(","));
-        auto id=where(p,s);p.end();auto k=key(t,id);auto old=tx.read_blob(k);if(!old)return "UPDATE 0";
-        auto row=stored_row(s,t,k,*old);for(auto& [i,v]:updates)row[i]=std::move(v);tx.write_blob(k,encode_row(s,row));return "UPDATE 1";
+        auto filters=predicates(p,s);require(!filters.empty(),"UPDATE requires WHERE");p.end();
+        auto rows=select_rows(tx,t,s,filters,plan(s,filters));BlobWrites changes;
+        for(const auto& [pk,old]:rows){auto next=old;for(const auto& [i,v]:updates)next[i]=v;changes[key(t,pk)]=encode_row(s,next);index_changes(changes,s,&old,&next);}
+        tx.watch_key(catalog(t));tx.apply_blob(std::move(changes));return "UPDATE "+std::to_string(rows.size());
     }
     if(p.take("delete")){
-        p.expect("from");auto t=p.name();auto s=schema(tx,t);auto id=where(p,s);p.end();auto k=key(t,id);if(!tx.read_blob(k))return "DELETE 0";tx.erase(k);return "DELETE 1";
+        p.expect("from");auto t=p.name();auto s=schema(tx,t);auto filters=predicates(p,s);require(!filters.empty(),"DELETE requires WHERE");p.end();
+        auto rows=select_rows(tx,t,s,filters,plan(s,filters));BlobWrites changes;
+        for(const auto& [pk,row]:rows){changes[key(t,pk)]=std::nullopt;index_changes(changes,s,&row,nullptr);}
+        tx.watch_key(catalog(t));tx.apply_blob(std::move(changes));return "DELETE "+std::to_string(rows.size());
     }
+    bool explaining=p.take("explain");
     if(p.take("select")){
         bool all=p.take("*");std::vector<std::string> names;if(!all){do{names.push_back(p.name());}while(p.take(","));}
         p.expect("from");auto t=p.name();auto s=schema(tx,t);std::vector<std::size_t> cols;
         if(all){for(std::size_t i=0;i<s.columns.size();++i)cols.push_back(i);}else for(const auto& n:names)cols.push_back(s.index(n));
-        std::optional<Value> id;if(p.pos<p.tokens.size()&&p.tokens[p.pos]=="where")id=where(p,s);p.end();
-        std::map<Value,Row> rows;
-        if(id){auto k=key(t,*id);if(auto b=tx.read_blob(k))rows.emplace(*id,stored_row(s,t,k,*b));}
-        else for(const auto& [k,b]:tx.scan_blob(prefix(t))){auto row=stored_row(s,t,k,*b);auto pk=std::get<Value>(row[s.pk]);rows.emplace(pk,std::move(row));}
+        auto filters=predicates(p,s);p.end();auto chosen=plan(s,filters);
+        if(explaining)return explain(s,filters,chosen);
+        auto rows=select_rows(tx,t,s,filters,chosen);
         std::ostringstream o;for(std::size_t i=0;i<cols.size();++i){if(i)o<<'\t';o<<s.columns[cols[i]].name;}o<<'\n';
         for(const auto& [pk,row]:rows){(void)pk;for(std::size_t i=0;i<cols.size();++i){if(i)o<<'\t';o<<show(row[cols[i]]);}o<<'\n';}o<<"("<<rows.size()<<" rows)";return o.str();
     }
+    require(!explaining,"EXPLAIN supports SELECT only");
     if(p.take("show")){
+        if(p.take("indexes")){p.expect("from");auto t=p.name();p.end();auto s=schema(tx,t);std::ostringstream o;o<<"index\tcolumn\n";for(const auto& c:s.columns)if(!c.index_name.empty())o<<c.index_name<<'\t'<<c.name<<'\n';return o.str();}
         p.expect("tables");p.end();std::ostringstream o;o<<"table\n";auto names=tx.scan_blob("c:");
         for(const auto& [k,v]:names){(void)decode_schema(*v);o<<k.substr(2)<<'\n';}o<<"("<<names.size()<<" tables)";return o.str();
     }
