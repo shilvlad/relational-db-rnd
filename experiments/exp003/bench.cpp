@@ -19,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <utility>
 #include <sys/resource.h>
 using U=uint64_t;
 using Sz=size_t;
@@ -82,6 +83,7 @@ template<bool Hybrid>class Engine{
     mutable std::mutex publication;
     U published=0;
     std::deque<bool> pending;
+    U pending_peak=0,out_of_order=0;
     std::condition_variable visible;
     const bool frontier;
     // Hooks used only by the deterministic publication-gap test.
@@ -89,10 +91,11 @@ template<bool Hybrid>class Engine{
     std::atomic<bool>* first_reserved=nullptr;
     std::atomic<bool>* second_installed=nullptr;
     U reserve_locked(){
-        pending.push_back(false);return published+pending.size();
+        pending.push_back(false);pending_peak=std::max<U>(pending_peak,pending.size());return published+pending.size();
     }
     void complete_locked(U ts){
         check(ts>published&&ts-published<=pending.size(),"invalid publication ticket");
+        out_of_order+=ts!=published+1;
         pending[ts-published-1]=true;
         while(!pending.empty()&&pending.front()){pending.pop_front();++published;}
         visible.notify_all();
@@ -175,6 +178,7 @@ public:
     }
     U bytes()const{return retained.load();}
     U peak_bytes()const{return peak.load();}
+    std::pair<U,U> frontier_stats()const{std::lock_guard g(publication);return {pending_peak,out_of_order};}
 };
 template<bool H>void self_test(bool frontier){
     Engine<H> e(4,2,frontier);
@@ -239,6 +243,7 @@ void gap_test(){
         pause.store(false,std::memory_order_release);
         a.join();b.join();
         check(e.read(s,0)[0]==initial&&e.read(s,2)[0]==initial,"old snapshot changed");
+        check(e.frontier_stats()==std::pair<U,U>{2,1},"gap stats");
         auto fresh=e.begin();check(fresh.ts()==2&&e.read(fresh,0)[0]==initial-1&&e.read(fresh,2)[0]==initial-2,"frontier not advanced");
     }
     e.gc();check(e.bytes()==4*sizeof(Version),"gap final GC");
@@ -334,7 +339,8 @@ template<bool H>void benchmark(const std::string& mode,Sz keys,Sz shards,Sz writ
     check(after==keys*sizeof(Version),"history remains after final GC");
     rusage usage{};check(getrusage(RUSAGE_SELF,&usage)==0,"getrusage");
     double sec=double(end-start)/1e9;
-    std::cout<<commits<<','<<aborts<<','<<reads<<','<<commits/sec<<','<<reads/sec<<','<<(commits+reads)/sec<<','<<pct(wl,990)<<','<<pct(al,990)<<','<<pct(rl,990)<<','<<wl.size()<<','<<al.size()<<','<<rl.size()<<','<<gc_lat.size()<<','<<pct(gc_lat,990)<<','<<before<<','<<peak<<','<<after<<','<<usage.ru_maxrss<<','<<queued<<','<<probes<<'\n';
+    const auto [pending_peak,out_of_order]=e.frontier_stats();
+    std::cout<<commits<<','<<aborts<<','<<reads<<','<<commits/sec<<','<<reads/sec<<','<<(commits+reads)/sec<<','<<pct(wl,990)<<','<<pct(al,990)<<','<<pct(rl,990)<<','<<wl.size()<<','<<al.size()<<','<<rl.size()<<','<<gc_lat.size()<<','<<pct(gc_lat,990)<<','<<before<<','<<peak<<','<<after<<','<<usage.ru_maxrss<<','<<queued<<','<<probes<<','<<pending_peak<<','<<out_of_order<<'\n';
 }
 int main(int argc,char** argv)try{
     if(argc==2&&std::string(argv[1])=="--self-test"){for(bool frontier:{false,true}){self_test<true>(frontier);concurrent_oracle<true>(frontier);}gap_test();std::cout<<"PASS SI, exact concurrent snapshots, publication-gap invisibility and reclamation\n";return 0;}
