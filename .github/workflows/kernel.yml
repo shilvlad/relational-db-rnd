@@ -1,0 +1,46 @@
+name: RDB kernel
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'kernel/**'
+      - '.github/workflows/kernel.yml'
+  pull_request:
+    paths:
+      - 'kernel/**'
+      - '.github/workflows/kernel.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S kernel -B build/kernel -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/kernel -j2
+      - run: ctest --test-dir build/kernel --output-on-failure
+      - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli
+  tsan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - run: cmake -S kernel -B build/kernel -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=thread -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+      - run: cmake --build build/kernel -j2
+      - run: ctest --test-dir build/kernel --output-on-failure
+  asan-ubsan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ASAN_OPTIONS: halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S kernel -B build/kernel -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined -no-pie"
+      - run: cmake --build build/kernel -j2
+      - run: ctest --test-dir build/kernel --output-on-failure

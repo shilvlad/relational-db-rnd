@@ -1,0 +1,40 @@
+name: EXP-001 v3
+on:
+  pull_request:
+    paths:
+      - 'experiments/exp001/v3/**'
+      - '.github/workflows/exp001-v3.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  correctness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 experiments/exp001/v3/run.py --workers 1,2 --keys 1024 --rates 10000,1000000 --duration-ms 20 --workloads uniform,hot --batches 1,8 --capacities 4 --trials 1 --out results/v3-smoke
+      - run: python3 experiments/exp001/v3/run.py --workers 1 --keys 4096 --rates 20000 --duration-ms 25 --workloads local,zipf --write-pct 0,100 --batches 8 --pin --first-touch worker --trials 1 --out results/v3-pin
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v3-correctness
+          path: |
+            results/v3-*/*.csv
+            results/v3-*/environment.json
+  tsan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - run: python3 experiments/exp001/v3/run.py --workers 2 --keys 64 --rates 100000 --duration-ms 20 --workloads uniform,hot --write-pct 100 --batches 1,8 --capacities 4 --trials 1 --tsan --out results/v3-tsan
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v3-tsan
+          path: |
+            results/v3-tsan/*.csv
+            results/v3-tsan/environment.json

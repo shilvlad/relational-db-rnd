@@ -1,0 +1,271 @@
+#include "rdb/engine.hpp"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fcntl.h>
+#include <iostream>
+#include <mutex>
+#include <shared_mutex>
+#include <stdexcept>
+#include <sys/file.h>
+#include <thread>
+#include <unistd.h>
+#include <unordered_set>
+#include <vector>
+namespace rdb {
+namespace {
+using U=std::uint64_t;
+using Sz=std::size_t;
+using Opt=std::optional<Blob>;
+constexpr Sz max_keys=65536,max_key=128,header_size=32,max_payload=max_keys*(8+max_key+max_blob_bytes);
+constexpr U image_magic=0x35424452,wal_magic=0x35584e54;
+void check(bool v,const char* msg){if(!v)throw std::runtime_error(msg);}
+[[noreturn]] void ioerr(const char* msg){throw std::runtime_error(std::string(msg)+": "+std::strerror(errno));}
+struct FD{
+    int fd;
+    explicit FD(int n):fd(n){if(n<0)ioerr("open");}
+    FD(const FD&)=delete;FD& operator=(const FD&)=delete;
+    ~FD(){::close(fd);}
+};
+void write_all(int fd,const uint8_t* p,Sz n){while(n){auto k=::write(fd,p,n);if(k<0){if(errno==EINTR)continue;ioerr("write");}check(k!=0,"zero write");p+=k;n-=Sz(k);}}
+Sz read_some(int fd,uint8_t* p,Sz n){Sz total=0;while(total<n){auto k=::read(fd,p+total,n-total);if(k<0){if(errno==EINTR)continue;ioerr("read");}if(!k)break;total+=Sz(k);}return total;}
+void sync(int fd){while(::fsync(fd)){if(errno==EINTR)continue;ioerr("fsync");}}
+void sync_dir(const std::filesystem::path& d){FD f(::open(d.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));sync(f.fd);}
+void fault(const char* stage){const char* s=std::getenv("RDB_FAULT");if(s&&std::string(s)==stage){auto msg=std::string("FAULT ")+stage+"\n";write_all(STDOUT_FILENO,reinterpret_cast<const uint8_t*>(msg.data()),msg.size());for(;;)::pause();}}
+template<class A>void put(A& a,Sz off,U x,Sz n){for(Sz i=0;i<n;++i)a[off+i]=uint8_t(x>>(8*i));}
+template<class A>U get(const A& a,Sz off,Sz n){U x=0;for(Sz i=0;i<n;++i)x|=U(a[off+i])<<(8*i);return x;}
+uint32_t crc(const uint8_t* p,Sz n){uint32_t c=~uint32_t(0);for(Sz i=0;i<n;++i){c^=p[i];for(int j=0;j<8;++j)c=(c>>1)^(0x82f63b78U&uint32_t(0-(c&1)));}return ~c;}
+void key_check(const std::string& k){check(!k.empty()&&k.size()<=max_key,"invalid key length");}
+struct Frame{U magic,lsn;BlobWrites writes;Sz bytes;};
+std::vector<uint8_t> encode(U magic,U lsn,const BlobWrites& w){
+    check(w.size()<=max_keys&&(magic==image_magic||!w.empty()),"frame count");
+    Sz payload=0;for(const auto& [k,v]:w){key_check(k);check(magic!=image_magic||v.has_value(),"image tombstone");check(!v||v->size()<=max_blob_bytes,"value too large");payload+=8+k.size()+(v?v->size():0);}
+    std::vector<uint8_t> b(header_size+payload+4);
+    put(b,0,magic,4);put(b,4,5,4);put(b,8,lsn,8);put(b,16,w.size(),4);put(b,20,payload,4);put(b,28,crc(b.data(),28),4);
+    Sz off=header_size;
+    for(const auto& [k,v]:w){
+        put(b,off,k.size(),2);put(b,off+2,v?1:0,1);put(b,off+4,v?v->size():0,4);
+        std::copy(k.begin(),k.end(),b.begin()+off+8);off+=8+k.size();
+        if(v){std::copy(v->begin(),v->end(),b.begin()+off);off+=v->size();}
+    }
+    put(b,off,crc(b.data(),off),4);return b;
+}
+std::optional<Frame> decode(int fd,bool image,Sz& tail){
+    std::array<uint8_t,header_size> h{};
+    Sz n=read_some(fd,h.data(),h.size());
+    if(n<h.size()){check(!image,"incomplete checkpoint header");tail=n;return {};}
+    U magic=get(h,0,4),lsn=get(h,8,8),count=get(h,16,4),payload=get(h,20,4);
+    check(magic==(image?image_magic:wal_magic)&&get(h,4,4)==5&&get(h,24,4)==0&&get(h,28,4)==crc(h.data(),28),"frame header CRC/format");
+    check(count<=max_keys&&(image||count>0)&&payload<=max_payload&&payload>=9*count&&payload<=(8+max_key+max_blob_bytes)*count,"frame bounds");
+    std::vector<uint8_t> b(header_size+payload+4);std::copy(h.begin(),h.end(),b.begin());
+    n=read_some(fd,b.data()+header_size,payload+4);
+    if(n<payload+4){check(!image,"incomplete checkpoint");tail=header_size+n;return {};}
+    check(get(b,b.size()-4,4)==crc(b.data(),b.size()-4),"frame CRC");
+    BlobWrites w;Sz off=header_size;std::string prev;
+    for(U i=0;i<count;++i){
+        check(off+8<=b.size()-4,"entry header");U len=get(b,off,2),flag=get(b,off+2,1),vlen=get(b,off+4,4);
+        check(len>=1&&len<=max_key&&vlen<=max_blob_bytes&&off+8+len+vlen<=b.size()-4&&flag<=1&&get(b,off+3,1)==0&&(flag||(!image&&vlen==0)),"entry bounds");
+        std::string k(reinterpret_cast<const char*>(b.data()+off+8),len);
+        check(i==0||k>prev,"entry order");prev=k;off+=8+len;
+        w.emplace(std::move(k),flag?Opt(std::string(reinterpret_cast<const char*>(b.data()+off),vlen)):Opt{});off+=vlen;
+    }
+    check(off==b.size()-4,"entry count/payload mismatch");
+    return Frame{magic,lsn,std::move(w),b.size()};
+}
+struct Recovered{U lsn,base,bytes;Sz tail;BlobWrites values;};
+Recovered recover(const std::filesystem::path& p){
+    FD f(::open(p.c_str(),O_RDONLY|O_CLOEXEC));Sz tail=0;auto first=decode(f.fd,true,tail);
+    check(first.has_value(),"missing checkpoint");
+    Recovered r{first->lsn,first->lsn,first->bytes,0,std::move(first->writes)};
+    while(auto frame=decode(f.fd,false,tail)){
+        check(r.lsn!=UINT64_MAX&&frame->lsn==r.lsn+1,"non-contiguous LSN");
+        for(auto& [k,v]:frame->writes){if(v)r.values[k]=v;else r.values.erase(k);}
+        check(r.values.size()<=max_keys,"live key limit");
+        r.lsn=frame->lsn;r.bytes+=frame->bytes;
+    }
+    r.tail=tail;return r;
+}
+struct Version{U ts;Opt value;};
+// Whole-blob versions are the typed-row reference layout.
+struct Cell{
+    std::deque<Version> versions;
+    U latest()const{return versions.empty()?0:versions.back().ts;}
+    Opt current()const{return versions.empty()?Opt{}:versions.back().value;}
+    Opt read(U ts)const{auto i=std::upper_bound(versions.begin(),versions.end(),ts,[](U t,const Version& v){return t<v.ts;});return i==versions.begin()?Opt{}:std::prev(i)->value;}
+    void gc(U h){while(versions.size()>1&&versions[1].ts<=h)versions.pop_front();}
+};
+struct Request{U snapshot;const BlobWrites& writes;const std::set<std::string>& guards;const std::set<std::string>& prefix_guards;bool done=false;U lsn=0;};
+}
+struct Engine::Impl{
+    std::filesystem::path dir,path,temp;
+    FD lock;
+    std::unique_ptr<FD> file;
+    Options opts;
+    mutable std::shared_mutex state;
+    std::map<std::string,Cell> rows;
+    std::map<U,Sz> active;
+    U published=0,base=0;
+    Sz live=0;
+    std::mutex qm;
+    std::condition_variable work,ack;
+    std::deque<Request*> queue;
+    bool stop=false;
+    std::thread writer;
+    Impl(const std::filesystem::path& d,Options o):dir(d),path(d/"data.rdb"),temp(d/"checkpoint.tmp"),lock(::open((d/"LOCK").c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0600)),opts(o){
+        check(opts.batch>=1&&opts.batch<=1024&&opts.wait_us<=1000000,"invalid options");
+        if(::flock(lock.fd,LOCK_EX|LOCK_NB))ioerr("database lock");
+        if(std::filesystem::exists(path)){
+            auto r=recover(path);published=r.lsn;base=r.base;live=r.values.size();
+            file=std::make_unique<FD>(::open(path.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC));
+            if(r.tail&&::ftruncate(file->fd,static_cast<off_t>(r.bytes)))ioerr("truncate");
+            sync(file->fd);
+            for(auto& [k,v]:r.values)rows[k].versions.push_back({published,v});
+            if(::unlink(temp.c_str())&&errno!=ENOENT)ioerr("unlink temp");
+            sync_dir(dir);
+        }else replace(0,{},false);
+        writer=std::thread([this]{loop();});
+    }
+    ~Impl(){{std::lock_guard g(qm);stop=true;}work.notify_one();writer.join();}
+    void replace(U ts,const BlobWrites& w,bool inject){
+        if(::unlink(temp.c_str())&&errno!=ENOENT)ioerr("unlink temp");
+        FD next(::open(temp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600));
+        auto b=encode(image_magic,ts,w);write_all(next.fd,b.data(),b.size());if(inject)fault("checkpoint-written");
+        sync(next.fd);if(inject)fault("checkpoint-synced");
+        if(::rename(temp.c_str(),path.c_str()))ioerr("rename checkpoint");
+        if(inject)fault("checkpoint-renamed");
+        sync_dir(dir);if(inject)fault("checkpoint-dir-synced");
+        file=std::make_unique<FD>(::open(path.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC));base=ts;
+    }
+    void checkpoint(){
+        BlobWrites w;U ts;
+        {std::shared_lock l(state);ts=published;for(const auto& [k,c]:rows)if(auto v=c.current())w.emplace(k,v);}
+        replace(ts,w,true);
+    }
+    void gc(){
+        U h=active.empty()?published:active.begin()->first;
+        for(auto i=rows.begin();i!=rows.end();){
+            i->second.gc(h);
+            if(!i->second.current()&&i->second.latest()<=h)i=rows.erase(i);else ++i;
+        }
+    }
+    void release(U ts){std::unique_lock l(state);auto i=active.find(ts);check(i!=active.end(),"snapshot release");if(!--i->second)active.erase(i);}
+    U submit(U ts,const BlobWrites& w,const std::set<std::string>& guards,const std::set<std::string>& prefixes){
+        Request r{ts,w,guards,prefixes};std::unique_lock l(qm);check(!stop,"closed");queue.push_back(&r);work.notify_one();ack.wait(l,[&]{return r.done;});return r.lsn;
+    }
+    void loop(){
+        std::vector<Request*> batch,accepted;std::vector<uint8_t> bytes;
+        for(;;){
+            {std::unique_lock l(qm);work.wait(l,[&]{return stop||!queue.empty();});if(queue.empty())break;
+             if(opts.wait_us&&queue.size()<opts.batch&&!stop)work.wait_until(l,std::chrono::steady_clock::now()+std::chrono::microseconds(opts.wait_us),[&]{return stop||queue.size()>=opts.batch;});
+             batch.clear();while(!queue.empty()&&batch.size()<opts.batch){batch.push_back(queue.front());queue.pop_front();}}
+            accepted.clear();bytes.clear();U next;Sz next_live;std::unordered_set<std::string> touched;
+            {
+                std::shared_lock l(state);next=published;next_live=live;
+                for(auto* r:batch){
+                    bool conflict=false;auto proposed=static_cast<int64_t>(next_live);
+                    auto changed=[&](const std::string& k){
+                        auto i=rows.find(k);
+                        return touched.contains(k)||(i!=rows.end()&&i->second.latest()>r->snapshot);
+                    };
+                    for(const auto& k:r->guards)if(changed(k)){conflict=true;break;}
+                    if(!conflict)for(const auto& prefix:r->prefix_guards){
+                        for(auto i=rows.lower_bound(prefix);i!=rows.end()&&i->first.starts_with(prefix);++i)
+                            if(i->second.latest()>r->snapshot){conflict=true;break;}
+                        if(!conflict)for(const auto& k:touched)if(k.starts_with(prefix)){conflict=true;break;}
+                        if(conflict)break;
+                    }
+                    if(conflict)continue;
+                    for(const auto& [k,v]:r->writes){
+                        auto i=rows.find(k);
+                        if(touched.contains(k)||(i!=rows.end()&&i->second.latest()>r->snapshot)){conflict=true;break;}
+                        proposed+=int(v.has_value())-int(i!=rows.end()&&i->second.current().has_value());
+                    }
+                    if(conflict||proposed>int64_t(max_keys))continue;
+                    check(proposed>=0&&next!=UINT64_MAX,"commit bounds");
+                    r->lsn=++next;next_live=Sz(proposed);accepted.push_back(r);
+                    for(const auto& [k,v]:r->writes){(void)v;touched.insert(k);}
+                    auto rec=encode(wal_magic,r->lsn,r->writes);bytes.insert(bytes.end(),rec.begin(),rec.end());
+                }
+            }
+            if(!accepted.empty()){
+                fault("before-wal");
+                if(const char* s=std::getenv("RDB_FAULT");s&&std::string(s)=="partial-wal"){write_all(file->fd,bytes.data(),17);fault("partial-wal");}
+                write_all(file->fd,bytes.data(),bytes.size());fault("wal-written");sync(file->fd);fault("wal-synced");
+                {std::unique_lock l(state);for(auto* r:accepted)for(const auto& [k,v]:r->writes)rows[k].versions.push_back({r->lsn,v});published=next;live=next_live;}
+                fault("published");
+            }
+            {std::lock_guard l(qm);for(auto* r:batch)r->done=true;}ack.notify_all();
+            if(opts.checkpoint_every&&published-base>=opts.checkpoint_every)checkpoint();
+            {std::unique_lock l(state);gc();}
+        }
+    }
+};
+Engine::Engine(const std::filesystem::path& d,Options o):p(std::make_shared<Impl>(d,o)){}
+Engine::~Engine()=default;
+Engine::Transaction::Transaction(std::shared_ptr<Impl> owner,Lsn ts):p(std::move(owner)),timestamp(ts){}
+Engine::Transaction::~Transaction(){if(open)close();}
+void Engine::Transaction::ensure()const{check(open,"transaction closed");}
+void Engine::Transaction::close(){open=false;writes.clear();p->release(timestamp);}
+Engine::Transaction Engine::begin(){std::unique_lock l(p->state);++p->active[p->published];return Transaction(p,p->published);}
+Lsn Engine::lsn()const{std::shared_lock l(p->state);return p->published;}
+Sz Engine::live_keys()const{std::shared_lock l(p->state);return p->live;}
+Opt Engine::Transaction::read_blob(const std::string& k)const{
+    ensure();key_check(k);auto w=writes.find(k);if(w!=writes.end())return w->second;
+    std::shared_lock l(p->state);auto i=p->rows.find(k);return i==p->rows.end()?Opt{}:i->second.read(timestamp);
+}
+BlobWrites Engine::Transaction::scan_blob(const std::string& prefix)const{
+    ensure();BlobWrites out;
+    {std::shared_lock l(p->state);for(auto i=p->rows.lower_bound(prefix);i!=p->rows.end()&&i->first.starts_with(prefix);++i)if(auto v=i->second.read(timestamp))out.emplace(i->first,v);}
+    for(auto i=writes.lower_bound(prefix);i!=writes.end()&&i->first.starts_with(prefix);++i){if(i->second)out[i->first]=i->second;else out.erase(i->first);}
+    return out;
+}
+std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const std::string& lower,const std::string& upper,bool reverse,Sz limit)const{
+    ensure();std::vector<std::pair<std::string,Blob>> out;
+    if(lower>=upper||!limit)return out;
+    std::shared_lock l(p->state);
+    auto a=p->rows.lower_bound(lower),ae=p->rows.lower_bound(upper);
+    auto b=writes.lower_bound(lower),be=writes.lower_bound(upper);
+    auto collect=[&](auto i,auto end,auto j,auto last,auto less){
+        while(out.size()<limit&&(i!=end||j!=last)){
+            if(j==last||(i!=end&&less(i->first,j->first))){
+                if(auto v=i->second.read(timestamp))out.emplace_back(i->first,std::move(*v));
+                ++i;
+            }else{
+                if(i!=end&&i->first==j->first)++i;
+                if(j->second)out.emplace_back(j->first,*j->second);
+                ++j;
+            }
+        }
+    };
+    if(reverse)collect(std::make_reverse_iterator(ae),std::make_reverse_iterator(a),std::make_reverse_iterator(be),std::make_reverse_iterator(b),std::greater<std::string>{});
+    else collect(a,ae,b,be,std::less<std::string>{});
+    return out;
+}
+void Engine::Transaction::write_blob(const std::string& k,Blob v){check(v.size()<=max_blob_bytes,"value too large");ensure();key_check(k);check(writes.contains(k)||writes.size()<max_keys,"write set limit");writes[k]=std::move(v);}
+namespace {
+Blob scalar_encode(Value v){Blob b(8,'\0');U bits=std::bit_cast<U>(v);for(Sz i=0;i<8;++i)b[i]=static_cast<char>(bits>>(8*i));return b;}
+Value scalar_decode(const Blob& b){check(b.size()==8,"not a scalar value");U bits=0;for(Sz i=0;i<8;++i)bits|=U(static_cast<unsigned char>(b[i]))<<(8*i);return std::bit_cast<Value>(bits);}
+}
+std::optional<Value> Engine::Transaction::read(const std::string& k)const{auto b=read_blob(k);return b?std::optional<Value>(scalar_decode(*b)):std::nullopt;}
+Writes Engine::Transaction::scan(const std::string& prefix)const{Writes out;for(const auto& [k,v]:scan_blob(prefix))out.emplace(k,scalar_decode(*v));return out;}
+void Engine::Transaction::write(const std::string& k,Value v){write_blob(k,scalar_encode(v));}
+void Engine::Transaction::watch_key(const std::string& k){ensure();key_check(k);guards.insert(k);}
+void Engine::Transaction::watch_prefix(const std::string& k){ensure();key_check(k);prefix_guards.insert(k);}
+void Engine::Transaction::apply_blob(BlobWrites changes){
+    ensure();Sz count=writes.size();
+    for(const auto& [k,v]:changes){key_check(k);check(!v||v->size()<=max_blob_bytes,"value too large");count+=!writes.contains(k);}
+    check(count<=max_keys,"write set limit");
+    // All validation before changing the private write set. Merge moves nodes.
+    writes.merge(changes);
+    for(auto& [k,v]:changes)writes.at(k)=std::move(v);
+}
+void Engine::Transaction::erase(const std::string& k){ensure();key_check(k);check(writes.contains(k)||writes.size()<max_keys,"write set limit");writes[k]=std::nullopt;}
+Commit Engine::Transaction::commit(){ensure();if(writes.empty()){close();return {true,0};}U ts=p->submit(timestamp,writes,guards,prefix_guards);close();return {ts!=0,ts};}
+void Engine::Transaction::rollback(){ensure();close();}
+}

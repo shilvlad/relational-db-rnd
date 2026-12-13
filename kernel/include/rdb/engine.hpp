@@ -1,0 +1,64 @@
+#pragma once
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <set>
+#include <vector>
+#include <utility>
+namespace rdb {
+using Value=std::int64_t;
+using Lsn=std::uint64_t;
+using Writes=std::map<std::string,std::optional<Value>>;
+using Blob=std::string;
+using BlobWrites=std::map<std::string,std::optional<Blob>>;
+inline constexpr std::size_t max_blob_bytes=4096;
+struct Commit {bool ok; Lsn lsn;};
+struct Options {std::size_t batch=16,wait_us=100,checkpoint_every=256;};
+class Engine {
+    struct Impl;
+    std::shared_ptr<Impl> p;
+public:
+    class Transaction {
+        friend class Engine;
+        std::shared_ptr<Impl> p;
+        Lsn timestamp;
+        bool open=true;
+        BlobWrites writes;
+        std::set<std::string> guards,prefix_guards;
+        Transaction(std::shared_ptr<Impl>,Lsn);
+        void ensure()const;
+        void close();
+    public:
+        Transaction(const Transaction&)=delete;
+        Transaction& operator=(const Transaction&)=delete;
+        Transaction(Transaction&&)=delete;
+        ~Transaction();
+        Lsn snapshot()const{return timestamp;}
+        std::optional<Value> read(const std::string&)const;
+        Writes scan(const std::string& prefix)const;
+        void write(const std::string&,Value);
+        std::optional<Blob> read_blob(const std::string&)const;
+        BlobWrites scan_blob(const std::string&)const;
+        // Half-open bytewise range; merge snapshot and local writes in key order.
+        std::vector<std::pair<std::string,Blob>> range_blob(const std::string& lower,const std::string& upper,bool reverse,std::size_t limit)const;
+        void write_blob(const std::string&,Blob);
+        // Opt-in commit validation for DDL/catalog synchronization.
+        void watch_key(const std::string&);
+        void watch_prefix(const std::string&);
+        void apply_blob(BlobWrites);
+        void erase(const std::string&);
+        Commit commit();
+        void rollback();
+    };
+    explicit Engine(const std::filesystem::path&,Options={});
+    Engine(const Engine&)=delete;
+    Engine& operator=(const Engine&)=delete;
+    ~Engine();
+    Transaction begin();
+    Lsn lsn()const;
+    std::size_t live_keys()const;
+};
+}
