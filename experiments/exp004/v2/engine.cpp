@@ -8,6 +8,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <memory>
 #include <deque>
 #include <filesystem>
 #include <iostream>
@@ -72,7 +74,7 @@ using Tx=std::array<uint8_t,tx_size>;
 void sync_dir(const std::filesystem::path& path){FD d(::open(path.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC));sync_fd(d.fd);}
 void fault(const char* stage){
     const char* s=std::getenv("RDB_FAULT");
-    if(s&&std::string(s)==stage){std::cout<<"FAULT "<<stage<<'\n'<<std::flush;for(;;)::pause();}
+    if(s&&std::string(s)==stage){auto msg=std::string("FAULT ")+stage+"\n";write_all(STDOUT_FILENO,reinterpret_cast<const uint8_t*>(msg.data()),msg.size());for(;;)::pause();}
 }
 struct State{U lsn=0,base=0;std::vector<U> balances;Sz tail=0;};
 std::vector<uint8_t> image(U lsn,const std::vector<U>& vals){
@@ -336,7 +338,7 @@ void live(const std::filesystem::path& dir,Sz cp){
     for(;;){
         U lsn;
         {auto s=e.begin();lsn=e.transfer(s,0,1,e.read(s,0)-1,e.read(s,1)+1);}
-        check(lsn!=0,"single writer conflict");std::cout<<"ACK "<<lsn<<'\n'<<std::flush;
+        check(lsn!=0,"single writer conflict");auto msg=std::string("ACK ")+std::to_string(lsn)+"\n";write_all(STDOUT_FILENO,reinterpret_cast<const uint8_t*>(msg.data()),msg.size());
     }
 }
 int main(int argc,char** argv)try{
@@ -346,9 +348,9 @@ int main(int argc,char** argv)try{
     }
     if(argc==3&&std::string(argv[1])=="test"){test(argv[2]);return 0;}
     if(argc==4&&std::string(argv[1])=="live"){live(argv[2],std::stoull(argv[3]));return 0;}
-    check(argc==12&&std::string(argv[1])=="bench","bench dir keys writers readers ops hold hot cap delay_us checkpoint_every");
+    check(argc==13&&std::string(argv[1])=="bench","bench dir keys writers readers ops hold hot cap delay_us checkpoint_every seed");
     Sz k=std::stoull(argv[3]),w=std::stoull(argv[4]),r=std::stoull(argv[5]),o=std::stoull(argv[6]),h=std::stoull(argv[7]),hot=std::stoull(argv[8]),cap=std::stoull(argv[9]),delay=std::stoull(argv[10]),cp=std::stoull(argv[11]);
     check(k>=2&&k<=65536&&k%2==0&&w&&w<=64&&r<=64&&o>=16&&o<=1000000&&h&&hot<=100&&cap&&cap<=1024&&delay<=1000000&&cp<=100000000,"invalid args");
-    bench(argv[2],k,w,r,o,h,hot,cap,delay,cp,20261213);
+    bench(argv[2],k,w,r,o,h,hot,cap,delay,cp,std::stoull(argv[12]));
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
