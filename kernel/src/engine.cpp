@@ -100,7 +100,7 @@ struct Cell{
     Opt read(U ts)const{auto i=std::upper_bound(versions.begin(),versions.end(),ts,[](U t,const Version& v){return t<v.ts;});return i==versions.begin()?Opt{}:std::prev(i)->value;}
     void gc(U h){while(versions.size()>1&&versions[1].ts<=h)versions.pop_front();}
 };
-struct Request{U snapshot;const BlobWrites& writes;bool done=false;U lsn=0;};
+struct Request{U snapshot;const BlobWrites& writes;const std::set<std::string>& guards;const std::set<std::string>& prefix_guards;bool done=false;U lsn=0;};
 }
 struct Engine::Impl{
     std::filesystem::path dir,path,temp;
@@ -155,8 +155,8 @@ struct Engine::Impl{
         }
     }
     void release(U ts){std::unique_lock l(state);auto i=active.find(ts);check(i!=active.end(),"snapshot release");if(!--i->second)active.erase(i);}
-    U submit(U ts,const BlobWrites& w){
-        Request r{ts,w};std::unique_lock l(qm);check(!stop,"closed");queue.push_back(&r);work.notify_one();ack.wait(l,[&]{return r.done;});return r.lsn;
+    U submit(U ts,const BlobWrites& w,const std::set<std::string>& guards,const std::set<std::string>& prefixes){
+        Request r{ts,w,guards,prefixes};std::unique_lock l(qm);check(!stop,"closed");queue.push_back(&r);work.notify_one();ack.wait(l,[&]{return r.done;});return r.lsn;
     }
     void loop(){
         std::vector<Request*> batch,accepted;std::vector<uint8_t> bytes;
@@ -169,6 +169,18 @@ struct Engine::Impl{
                 std::shared_lock l(state);next=published;next_live=live;
                 for(auto* r:batch){
                     bool conflict=false;auto proposed=static_cast<int64_t>(next_live);
+                    auto changed=[&](const std::string& k){
+                        auto i=rows.find(k);
+                        return touched.contains(k)||(i!=rows.end()&&i->second.latest()>r->snapshot);
+                    };
+                    for(const auto& k:r->guards)if(changed(k)){conflict=true;break;}
+                    if(!conflict)for(const auto& prefix:r->prefix_guards){
+                        for(auto i=rows.lower_bound(prefix);i!=rows.end()&&i->first.starts_with(prefix);++i)
+                            if(i->second.latest()>r->snapshot){conflict=true;break;}
+                        if(!conflict)for(const auto& k:touched)if(k.starts_with(prefix)){conflict=true;break;}
+                        if(conflict)break;
+                    }
+                    if(conflict)continue;
                     for(const auto& [k,v]:r->writes){
                         auto i=rows.find(k);
                         if(touched.contains(k)||(i!=rows.end()&&i->second.latest()>r->snapshot)){conflict=true;break;}
@@ -221,7 +233,17 @@ Value scalar_decode(const Blob& b){check(b.size()==8,"not a scalar value");U bit
 std::optional<Value> Engine::Transaction::read(const std::string& k)const{auto b=read_blob(k);return b?std::optional<Value>(scalar_decode(*b)):std::nullopt;}
 Writes Engine::Transaction::scan(const std::string& prefix)const{Writes out;for(const auto& [k,v]:scan_blob(prefix))out.emplace(k,scalar_decode(*v));return out;}
 void Engine::Transaction::write(const std::string& k,Value v){write_blob(k,scalar_encode(v));}
+void Engine::Transaction::watch_key(const std::string& k){ensure();key_check(k);guards.insert(k);}
+void Engine::Transaction::watch_prefix(const std::string& k){ensure();key_check(k);prefix_guards.insert(k);}
+void Engine::Transaction::apply_blob(BlobWrites changes){
+    ensure();Sz count=writes.size();
+    for(const auto& [k,v]:changes){key_check(k);check(!v||v->size()<=max_blob_bytes,"value too large");count+=!writes.contains(k);}
+    check(count<=max_keys,"write set limit");
+    // All validation before changing the private write set. Merge moves nodes.
+    writes.merge(changes);
+    for(auto& [k,v]:changes)writes.at(k)=std::move(v);
+}
 void Engine::Transaction::erase(const std::string& k){ensure();key_check(k);check(writes.contains(k)||writes.size()<max_keys,"write set limit");writes[k]=std::nullopt;}
-Commit Engine::Transaction::commit(){ensure();if(writes.empty()){close();return {true,0};}U ts=p->submit(timestamp,writes);close();return {ts!=0,ts};}
+Commit Engine::Transaction::commit(){ensure();if(writes.empty()){close();return {true,0};}U ts=p->submit(timestamp,writes,guards,prefix_guards);close();return {ts!=0,ts};}
 void Engine::Transaction::rollback(){ensure();close();}
 }
