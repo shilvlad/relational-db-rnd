@@ -452,6 +452,17 @@ Opt Engine::Transaction::read_blob(const std::string& k)const{
     ensure();key_check(k);auto w=writes.find(k);if(w!=writes.end())return w->second;
     auto& s=p->shard(k);std::shared_lock l(p->read_mutex(s));auto i=s.rows.find(k);return i==s.rows.end()?Opt{}:i->second.read(timestamp);
 }
+void Engine::Transaction::visit_prefix(const std::string& prefix,const std::function<void(const std::string&,const Blob&)>& visitor)const{
+    ensure();auto [first,last]=p->prefix_span(prefix);
+    for(Sz index=first;index<last;++index){
+        auto& s=*p->shards[index];std::shared_lock l(p->read_mutex(s));
+        for(auto i=s.rows.lower_bound(prefix);i!=s.rows.end()&&i->first.starts_with(prefix);++i){
+            if(writes.contains(i->first))continue;
+            if(auto* v=i->second.visible(timestamp))visitor(i->first,*v);
+        }
+    }
+    for(auto i=writes.lower_bound(prefix);i!=writes.end()&&i->first.starts_with(prefix);++i)if(i->second)visitor(i->first,*i->second);
+}
 BlobWrites Engine::Transaction::scan_blob(const std::string& prefix)const{
     ensure();BlobWrites out;
     auto [first,last]=p->prefix_span(prefix);
