@@ -21,6 +21,7 @@ jobs:
       - run: cmake -S kernel -B build/kernel -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build/kernel -j2
       - run: ctest --test-dir build/kernel --output-on-failure
+      - run: ctest --test-dir build/kernel -N | grep -q kernel-publication-probe
       - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli
       - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli 8
       - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli 8 heap
