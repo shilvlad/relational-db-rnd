@@ -10,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
+#include <future>
 #include <iostream>
 #include <mutex>
 #include <queue>
@@ -42,22 +43,31 @@ void sync_dir(const std::filesystem::path& d){FD f(::open(d.c_str(),O_RDONLY|O_D
 void fault(const char* stage){const char* s=std::getenv("RDB_FAULT");if(s&&std::string(s)==stage){auto msg=std::string("FAULT ")+stage+"\n";write_all(STDOUT_FILENO,reinterpret_cast<const uint8_t*>(msg.data()),msg.size());for(;;)::pause();}}
 template<class A>void put(A& a,Sz off,U x,Sz n){for(Sz i=0;i<n;++i)a[off+i]=uint8_t(x>>(8*i));}
 template<class A>U get(const A& a,Sz off,Sz n){U x=0;for(Sz i=0;i<n;++i)x|=U(a[off+i])<<(8*i);return x;}
-uint32_t crc(const uint8_t* p,Sz n){uint32_t c=~uint32_t(0);for(Sz i=0;i<n;++i){c^=p[i];for(int j=0;j<8;++j)c=(c>>1)^(0x82f63b78U&uint32_t(0-(c&1)));}return ~c;}
+constexpr auto crc_table(){
+    std::array<uint32_t,256> a{};
+    for(uint32_t i=0;i<256;++i){auto c=i;for(int j=0;j<8;++j)c=(c>>1)^(0x82f63b78U&uint32_t(0-(c&1)));a[i]=c;}
+    return a;
+}
+constexpr auto crc_lookup=crc_table();
+uint32_t crc(const uint8_t* p,Sz n){uint32_t c=~uint32_t(0);for(Sz i=0;i<n;++i)c=(c>>8)^crc_lookup[(c^p[i])&255];return ~c;}
 void key_check(const std::string& k){check(!k.empty()&&k.size()<=max_key,"invalid key length");}
 struct Frame{U magic,lsn;BlobWrites writes;Sz bytes;};
-std::vector<uint8_t> encode(U magic,U lsn,const BlobWrites& w){
+void append_frame(std::vector<uint8_t>& b,U magic,U lsn,const BlobWrites& w){
     check(w.size()<=max_keys&&(magic==image_magic||!w.empty()),"frame count");
     Sz payload=0;for(const auto& [k,v]:w){key_check(k);check(magic!=image_magic||v.has_value(),"image tombstone");check(!v||v->size()<=max_blob_bytes,"value too large");payload+=8+k.size()+(v?v->size():0);}
-    std::vector<uint8_t> b(header_size+payload+4);
-    put(b,0,magic,4);put(b,4,5,4);put(b,8,lsn,8);put(b,16,w.size(),4);put(b,20,payload,4);put(b,28,crc(b.data(),28),4);
-    Sz off=header_size;
+    Sz start=b.size();b.resize(start+header_size+payload+4);
+    put(b,start,magic,4);put(b,start+4,5,4);put(b,start+8,lsn,8);put(b,start+16,w.size(),4);put(b,start+20,payload,4);put(b,start+28,crc(b.data()+start,28),4);
+    Sz off=start+header_size;
     for(const auto& [k,v]:w){
         put(b,off,k.size(),2);put(b,off+2,v?1:0,1);put(b,off+4,v?v->size():0,4);
         std::copy(k.begin(),k.end(),b.begin()+off+8);off+=8+k.size();
         if(v){std::copy(v->begin(),v->end(),b.begin()+off);off+=v->size();}
     }
-    put(b,off,crc(b.data(),off),4);return b;
+    put(b,off,crc(b.data()+start,off-start),4);
 }
+std::vector<uint8_t> encode(U magic,U lsn,const BlobWrites& w){std::vector<uint8_t> b;append_frame(b,magic,lsn,w);return b;}
+using Clock=std::chrono::steady_clock;
+U ns_since(Clock::time_point t){return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-t).count();}
 std::optional<Frame> decode(int fd,bool image,Sz& tail){
     std::array<uint8_t,header_size> h{};
     Sz n=read_some(fd,h.data(),h.size());
@@ -106,7 +116,7 @@ struct Cell{
     void gc(U h){while(versions.size()>1&&versions[1].ts<=h)versions.pop_front();}
 };
 struct Shard{mutable std::shared_mutex mutex;std::map<std::string,Cell> rows;std::deque<std::string> dirty;};
-struct Request{U snapshot;const BlobWrites& writes;const std::set<std::string>& guards;const std::set<std::string>& prefix_guards;bool done=false;U lsn=0;std::condition_variable ready{};};
+struct Request{U snapshot;const BlobWrites& writes;const std::set<std::string>& guards;const std::set<std::string>& prefix_guards;bool done=false;U lsn=0;std::condition_variable ready{};Clock::time_point queued{};};
 }
 struct Engine::Impl{
     std::filesystem::path dir,path,temp;
@@ -139,6 +149,11 @@ struct Engine::Impl{
     U published=0,base=0;
     Sz live=0;
     std::atomic<U> wal_bytes{0},wal_syncs{0},checkpoint_bytes{0},checkpoints{0};
+    enum Phase{batches,requests,accepted_count,queue_time,validation_time,encode_time,write_time,sync_time,install_time,ack_time,checkpoint_time,background_time,skipped,phase_count};
+    std::array<std::atomic<U>,phase_count> profile{};
+    void count(Phase phase,U value){if(opts.profile_commits)profile[phase].fetch_add(value,std::memory_order_relaxed);}
+    Clock::time_point tick()const{return opts.profile_commits?Clock::now():Clock::time_point{};}
+    void elapsed(Phase phase,Clock::time_point t){if(opts.profile_commits)count(phase,ns_since(t));}
     std::atomic<U> gc_visits{0},gc_removed{0},gc_ns{0},gc_pending{0};
     U sweep_visits=0,sweep_removed=0,sweep_pending=0; // single writer only
     std::mutex qm;
@@ -148,6 +163,8 @@ struct Engine::Impl{
     std::thread writer;
     Impl(const std::filesystem::path& d,Options o):dir(d),path(d/"data.rdb"),temp(d/"checkpoint.tmp"),lock(::open((d/"LOCK").c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0600)),opts(o){
         check(opts.batch>=1&&opts.batch<=1024&&opts.wait_us<=1000000&&opts.shards>=1&&opts.shards<=64&&opts.range_page>=1&&opts.range_page<=256,"invalid options");
+        check(opts.idle_gc_ms<=60000,"idle GC interval");
+        check(!opts.idle_gc_ms||opts.dirty_gc,"idle GC requires dirty GC");
         check(!opts.gc_budget||opts.dirty_gc,"GC budget requires dirty GC");
         if(!opts.split_keys.empty()){
             check(opts.split_keys.size()+1==opts.shards,"split count must equal shards minus one");
@@ -251,7 +268,7 @@ struct Engine::Impl{
         else{std::unique_lock l(state);remove();}
     }
     U submit(U ts,const BlobWrites& w,const std::set<std::string>& guards,const std::set<std::string>& prefixes){
-        Request r{ts,w,guards,prefixes};std::unique_lock l(qm);check(!stop,"closed");queue.push_back(&r);work.notify_one();if(opts.targeted_ack)r.ready.wait(l,[&]{return r.done;});else ack.wait(l,[&]{return r.done;});return r.lsn;
+        Request r{ts,w,guards,prefixes};std::unique_lock l(qm);check(!stop,"closed");r.queued=tick();queue.push_back(&r);work.notify_one();if(opts.targeted_ack)r.ready.wait(l,[&]{return r.done;});else ack.wait(l,[&]{return r.done;});return r.lsn;
     }
     void loop(){
         std::vector<Request*> batch,accepted;std::vector<uint8_t> bytes;
@@ -259,6 +276,8 @@ struct Engine::Impl{
             {std::unique_lock l(qm);work.wait(l,[&]{return stop||!queue.empty();});if(queue.empty())break;
              if(opts.wait_us&&queue.size()<opts.batch&&!stop)work.wait_until(l,std::chrono::steady_clock::now()+std::chrono::microseconds(opts.wait_us),[&]{return stop||queue.size()>=opts.batch;});
              batch.clear();while(!queue.empty()&&batch.size()<opts.batch){batch.push_back(queue.front());queue.pop_front();}}
+            count(batches,1);count(requests,batch.size());if(opts.profile_commits)for(auto* r:batch)elapsed(queue_time,r->queued);
+            auto phase_start=tick();U encode_ns=0;
             accepted.clear();bytes.clear();U next;Sz next_live;std::unordered_set<std::string> touched;
             {
                 std::shared_lock l(state,std::defer_lock);if(!opts.short_writer)l.lock();next=published;next_live=live;
@@ -289,13 +308,15 @@ struct Engine::Impl{
                     check(proposed>=0&&next!=UINT64_MAX,"commit bounds");
                     r->lsn=++next;next_live=Sz(proposed);accepted.push_back(r);
                     for(const auto& [k,v]:r->writes){(void)v;touched.insert(k);}
-                    auto rec=encode(wal_magic,r->lsn,r->writes);bytes.insert(bytes.end(),rec.begin(),rec.end());
+                    auto t=tick();append_frame(bytes,wal_magic,r->lsn,r->writes);if(opts.profile_commits)encode_ns+=ns_since(t);
                 }
             }
+            if(opts.profile_commits){count(encode_time,encode_ns);count(validation_time,ns_since(phase_start)-encode_ns);}
+            count(accepted_count,accepted.size());
             if(!accepted.empty()){
-                fault("before-wal");
+                phase_start=tick();fault("before-wal");
                 if(const char* s=std::getenv("RDB_FAULT");s&&std::string(s)=="partial-wal"){write_all(file->fd,bytes.data(),17);fault("partial-wal");}
-                write_all(file->fd,bytes.data(),bytes.size());fault("wal-written");sync(file->fd);wal_bytes.fetch_add(bytes.size(),std::memory_order_relaxed);wal_syncs.fetch_add(1,std::memory_order_relaxed);fault("wal-synced");
+                write_all(file->fd,bytes.data(),bytes.size());elapsed(write_time,phase_start);fault("wal-written");phase_start=tick();sync(file->fd);elapsed(sync_time,phase_start);wal_bytes.fetch_add(bytes.size(),std::memory_order_relaxed);wal_syncs.fetch_add(1,std::memory_order_relaxed);fault("wal-synced");phase_start=tick();
                 {
                     std::unique_lock l(state,std::defer_lock);
                     const bool split=opts.short_publish&&shards.size()>1;
@@ -316,8 +337,9 @@ struct Engine::Impl{
                     if(split)l.lock();
                     published=next;live=next_live;
                 }
-                fault("published");
+                elapsed(install_time,phase_start);fault("published");
             }
+            phase_start=tick();
             {
                 std::lock_guard l(qm);
                 for(auto* r:batch){
@@ -327,8 +349,8 @@ struct Engine::Impl{
                     if(opts.targeted_ack)r->ready.notify_one();
                 }
             }
-            if(!opts.targeted_ack)ack.notify_all();
-            if(opts.checkpoint_every&&published-base>=opts.checkpoint_every)checkpoint();
+            if(!opts.targeted_ack)ack.notify_all();elapsed(ack_time,phase_start);
+            if(opts.checkpoint_every&&published-base>=opts.checkpoint_every){auto t=tick();checkpoint();elapsed(checkpoint_time,t);}
             gc();
         }
     }
@@ -336,6 +358,9 @@ struct Engine::Impl{
 Engine::Engine(const std::filesystem::path& d,Options o):p(std::make_shared<Impl>(d,o)){}
 Engine::~Engine()=default;
 Diagnostics Engine::diagnostics()const{return {p->gc_visits.load(),p->gc_removed.load(),p->gc_ns.load(),p->gc_pending.load()};}
+CommitProfile Engine::commit_profile()const{
+    const auto& a=p->profile;return {a[0].load(),a[1].load(),a[2].load(),a[3].load(),a[4].load(),a[5].load(),a[6].load(),a[7].load(),a[8].load(),a[9].load(),a[10].load(),a[11].load(),a[12].load()};
+}
 Metrics Engine::metrics()const{return {p->wal_bytes.load(),p->wal_syncs.load(),p->checkpoint_bytes.load(),p->checkpoints.load()};}
 Engine::Transaction::Transaction(std::shared_ptr<Impl> owner,Lsn ts):p(std::move(owner)),timestamp(ts){}
 Engine::Transaction::~Transaction(){if(open)close();}
