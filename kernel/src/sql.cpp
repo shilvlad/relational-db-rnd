@@ -488,7 +488,7 @@ std::map<Value,Row> join_rows(Engine::Transaction& tx,const Join& j,const Predic
 }
 std::string unqualified(const std::string& n){auto i=n.find('.');return i==std::string::npos?n:n.substr(i+1);}
 
-std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,bool analyze){
+std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,bool analyze,WireResult* wire){
     bool all=p.take("*");std::vector<RawProjection> raw;
     if(!all){
         do{
@@ -591,7 +591,11 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
     if(index_order)description+=reverse?"\nIndex Order DESC":"\nIndex Order ASC";
     else if(!sorts.empty())description+="\nSort";
     if(limit!=std::numeric_limits<std::size_t>::max()||offset)description+="\nLimit/Offset";
-    if(explaining&&!analyze)return description;
+    auto explain_result=[&](std::string text){
+        if(wire){wire->columns={{"QUERY PLAN",25,-1}};wire->rows.push_back({text});wire->tag="EXPLAIN";}
+        return text;
+    };
+    if(explaining&&!analyze)return explain_result(description);
     auto start=std::chrono::steady_clock::now();ScanStats stats;JoinStats js;
     std::map<Value,Row> rows;
     std::vector<Result> result;
@@ -657,14 +661,42 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
     auto begin=std::min(offset,result.size());auto count=std::min(limit,result.size()-begin);
     if(analyze){
         auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
-        std::ostringstream o;o<<description<<"\nrows_visited="<<stats.visited<<"\nindex_entries="<<stats.index_entries<<"\nrows_matched="<<matched<<"\nrows_before_limit="<<result.size()<<"\nrows_returned="<<count<<"\nexecution_ns="<<elapsed;if(index_order&&limit!=std::numeric_limits<std::size_t>::max())o<<"\nlimit_pushdown=true";if(join)o<<"\nleft_rows="<<js.left_rows<<"\nright_rows_visited="<<js.right_rows<<"\njoin_comparisons="<<js.comparisons<<"\njoin_probes="<<js.probes<<"\njoined_rows="<<js.joined;return o.str();
+        std::ostringstream o;o<<description<<"\nrows_visited="<<stats.visited<<"\nindex_entries="<<stats.index_entries<<"\nrows_matched="<<matched<<"\nrows_before_limit="<<result.size()<<"\nrows_returned="<<count<<"\nexecution_ns="<<elapsed;if(index_order&&limit!=std::numeric_limits<std::size_t>::max())o<<"\nlimit_pushdown=true";if(join)o<<"\nleft_rows="<<js.left_rows<<"\nright_rows_visited="<<js.right_rows<<"\njoin_comparisons="<<js.comparisons<<"\njoin_probes="<<js.probes<<"\njoined_rows="<<js.joined;return explain_result(o.str());
+    }
+    if(wire){
+        for(const auto& x:proj){
+            WireColumn col{x.label,25,-1};
+            if(x.agg==Agg::count){col.oid=20;col.size=8;}
+            else if(x.agg==Agg::sum||x.agg==Agg::avg)col.oid=1700;
+            else{
+                switch(s.columns[x.col].type){
+                    case Type::bigint:col.oid=20;col.size=8;break;
+                    case Type::integer:col.oid=23;col.size=4;break;
+                    case Type::boolean:col.oid=16;col.size=1;break;
+                    case Type::text:break;
+                }
+            }
+            wire->columns.push_back(std::move(col));
+        }
+        wire->rows.reserve(count);
+        for(std::size_t j=begin;j<begin+count;++j){
+            std::vector<std::optional<std::string>> row;
+            for(const auto& v:result[j]){
+                if(null_result(v))row.emplace_back();
+                else if(auto x=std::get_if<std::string>(&v.value))row.emplace_back(*x);
+                else if(auto x=std::get_if<bool>(&v.value))row.emplace_back(*x?"t":"f");
+                else row.emplace_back(format_result(v));
+            }
+            wire->rows.push_back(std::move(row));
+        }
+        wire->tag="SELECT "+std::to_string(count);return wire->tag;
     }
     std::ostringstream o;
     for(std::size_t i=0;i<proj.size();++i){if(i)o<<'\t';o<<proj[i].label;}o<<'\n';
     for(std::size_t j=begin;j<begin+count;++j){const auto& r=result[j];for(std::size_t i=0;i<r.size();++i){if(i)o<<'\t';o<<format_result(r[i]);}o<<'\n';}
     o<<"("<<count<<" rows)";return o.str();
 }
-std::string statement(Parser& p,Engine::Transaction& tx){
+std::string statement(Parser& p,Engine::Transaction& tx,WireResult* wire){
     if(p.take("create")&&p.take("index")){
         auto name=p.name();p.expect("on");auto t=p.name();auto s=schema(tx,t);
         p.expect("(");OrderedIndex idx{name,{}};
@@ -715,21 +747,23 @@ std::string statement(Parser& p,Engine::Transaction& tx){
         tx.watch_key(catalog(t));tx.apply_blob(std::move(changes));return "DELETE "+std::to_string(rows.size());
     }
     bool explaining=p.take("explain");bool analyze=explaining&&p.take("analyze");
-    if(p.take("select"))return execute_select(p,tx,explaining,analyze);
+    if(p.take("select"))return execute_select(p,tx,explaining,analyze,wire);
     require(!explaining,"EXPLAIN supports SELECT only");
     if(p.take("show")){
+        require(!wire,"SHOW through wire is not implemented; use SQL SELECT or CLI catalog commands");
         if(p.take("indexes")){p.expect("from");auto t=p.name();p.end();auto s=schema(tx,t);std::ostringstream o;o<<"index\tcolumn\n";for(const auto& c:s.columns)if(!c.index_name.empty())o<<c.index_name<<'\t'<<c.name<<'\n';for(const auto& idx:s.ordered){o<<idx.name<<'\t';for(std::size_t i=0;i<idx.cols.size();++i){if(i)o<<',';o<<s.columns[idx.cols[i]].name;}o<<'\n';}return o.str();}
         p.expect("tables");p.end();std::ostringstream o;o<<"table\n";auto names=tx.scan_blob("c:");
         for(const auto& [k,v]:names){(void)decode_schema(*v);o<<k.substr(2)<<'\n';}o<<"("<<names.size()<<" tables)";return o.str();
     }
     if(p.take("describe")){
+        require(!wire,"DESCRIBE through wire is not implemented");
         auto t=p.name();p.end();auto s=schema(tx,t);std::ostringstream o;o<<"column\ttype\tnot_null\tprimary_key\n";
         for(const auto& c:s.columns){const char* type=c.type==Type::bigint?"BIGINT":c.type==Type::integer?"INTEGER":c.type==Type::boolean?"BOOLEAN":"TEXT";o<<c.name<<'\t'<<type<<'\t'<<(c.notnull?"true":"false")<<'\t'<<(c.pk?"true":"false")<<'\n';}o<<"("<<s.columns.size()<<" columns)";return o.str();
     }
     throw std::runtime_error("unsupported SQL statement");
 }
 }
-std::string Session::execute(const std::string& sql){
+std::string Session::execute_impl(const std::string& sql,WireResult* wire){
     Parser p(sql);
     if(p.take("begin")){
         p.end();require(!active,"transaction already active");active.reset(new Engine::Transaction(engine.begin()));return "BEGIN";
@@ -740,7 +774,17 @@ std::string Session::execute(const std::string& sql){
     if(p.take("rollback")){
         p.end();require(bool(active),"no active transaction");active->rollback();active.reset();return "ROLLBACK";
     }
-    if(active)return statement(p,*active);
-    auto tx=engine.begin();auto result=statement(p,tx);require(tx.commit().ok,"transaction conflict or capacity limit");return result;
+    if(active)return statement(p,*active,wire);
+    auto tx=engine.begin();auto result=statement(p,tx,wire);require(tx.commit().ok,"transaction conflict or capacity limit");return result;
+}
+std::string Session::execute(const std::string& sql){return execute_impl(sql,nullptr);}
+WireResult Session::execute_wire(const std::string& sql){
+    WireResult result;auto tag=execute_impl(sql,&result);
+    if(result.tag.empty()){
+        if(tag.starts_with("INSERT "))tag="INSERT 0 "+tag.substr(7);
+        else if(tag.starts_with("COMMIT "))tag="COMMIT";
+        result.tag=std::move(tag);
+    }
+    return result;
 }
 }
