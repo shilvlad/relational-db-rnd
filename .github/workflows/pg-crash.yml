@@ -1,0 +1,25 @@
+name: PostgreSQL crash comparison
+on:
+  pull_request:
+    paths:
+      - 'benchmarks/postgresql/crash.py'
+      - '.github/workflows/pg-crash.yml'
+      - 'kernel/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  crash-recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S kernel -B build/kernel -DCMAKE_BUILD_TYPE=Release && cmake --build build/kernel -j2
+      - run: sudo apt-get update -qq && sudo apt-get install -y postgresql-16 postgresql-client-16
+      - name: Isolated process crash matrix
+        run: python3 benchmarks/postgresql/crash.py --rdb build/kernel/rdb-cli --pg-bin /usr/lib/postgresql/16/bin --transactions 128 --checkpoints 0,32 --race-us 0,200,1000 --trials 2 --out results/pg-crash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pg-crash-comparison
+          path: results/pg-crash/
