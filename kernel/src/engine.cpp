@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <mutex>
+#include <queue>
 #include <shared_mutex>
 #include <stdexcept>
 #include <sys/file.h>
@@ -98,7 +99,8 @@ struct Cell{
     std::deque<Version> versions;
     U latest()const{return versions.empty()?0:versions.back().ts;}
     Opt current()const{return versions.empty()?Opt{}:versions.back().value;}
-    Opt read(U ts)const{auto i=std::upper_bound(versions.begin(),versions.end(),ts,[](U t,const Version& v){return t<v.ts;});return i==versions.begin()?Opt{}:std::prev(i)->value;}
+    const Blob* visible(U ts)const{auto i=std::upper_bound(versions.begin(),versions.end(),ts,[](U t,const Version& v){return t<v.ts;});if(i==versions.begin())return nullptr;const auto& v=std::prev(i)->value;return v?&*v:nullptr;}
+    Opt read(U ts)const{if(auto* v=visible(ts))return *v;return {};}
     void gc(U h){while(versions.size()>1&&versions[1].ts<=h)versions.pop_front();}
 };
 struct Shard{mutable std::shared_mutex mutex;std::map<std::string,Cell> rows;};
@@ -244,6 +246,54 @@ BlobWrites Engine::Transaction::scan_blob(const std::string& prefix)const{
 std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const std::string& lower,const std::string& upper,bool reverse,Sz limit)const{
     ensure();std::vector<std::pair<std::string,Blob>> out;
     if(lower>=upper||!limit)return out;
+    if(p->shards.size()>1&&p->opts.range_merge==RangeMerge::heap){
+        // Keep iterators and version references valid for this statement.
+        // Lock shards in ascending order, never acquire state here.
+        // The single writer holds at most one shard latch at a time.
+        std::vector<std::shared_lock<std::shared_mutex>> held;
+        held.reserve(p->shards.size());
+        for(auto& shard:p->shards)held.emplace_back(shard->mutex);
+        auto merge=[&](auto begin,auto end,auto private_begin,auto private_end,auto less){
+            using Iterator=decltype(begin(*p->shards[0]));
+            struct Cursor{Iterator it,last;const Blob* value=nullptr;};
+            std::vector<Cursor> cursors;cursors.reserve(p->shards.size());
+            auto advance=[&](Cursor& c){
+                c.value=nullptr;
+                for(;c.it!=c.last;++c.it){
+                    if(!writes.empty()&&writes.contains(c.it->first))continue;
+                    if(auto* v=c.it->second.visible(timestamp)){c.value=v;return;}
+                }
+            };
+            auto cmp=[&](Sz a,Sz b){return less(cursors[b].it->first,cursors[a].it->first);};
+            std::priority_queue<Sz,std::vector<Sz>,decltype(cmp)> heap(cmp);
+            for(auto& shard:p->shards){
+                cursors.push_back({begin(*shard),end(*shard)});
+                advance(cursors.back());
+                if(cursors.back().value)heap.push(cursors.size()-1);
+            }
+            auto w=private_begin;
+            auto skip_deleted=[&](){while(w!=private_end&&!w->second)++w;};
+            skip_deleted();
+            while(out.size()<limit&&(!heap.empty()||w!=private_end)){
+                if(w!=private_end&&(heap.empty()||less(w->first,cursors[heap.top()].it->first))){
+                    out.emplace_back(w->first,*w->second);++w;skip_deleted();
+                }else{
+                    auto i=heap.top();heap.pop();auto& c=cursors[i];
+                    out.emplace_back(c.it->first,*c.value);
+                    if(out.size()==limit)break;
+                    ++c.it;advance(c);if(c.value)heap.push(i);
+                }
+            }
+        };
+        auto b=writes.lower_bound(lower),e=writes.lower_bound(upper);
+        if(reverse)merge([&](const Shard& s){return std::make_reverse_iterator(s.rows.lower_bound(upper));},
+                         [&](const Shard& s){return std::make_reverse_iterator(s.rows.lower_bound(lower));},
+                         std::make_reverse_iterator(e),std::make_reverse_iterator(b),std::greater<std::string>{});
+        else merge([&](const Shard& s){return s.rows.lower_bound(lower);},
+                   [&](const Shard& s){return s.rows.lower_bound(upper);},
+                   b,e,std::less<std::string>{});
+        return out;
+    }
     if(p->shards.size()>1){
         // Each shard contributes at most limit visible non-overridden rows.
         // Merge into a bounded ordered result; local writes shadow all shards.

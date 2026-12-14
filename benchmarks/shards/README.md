@@ -12,3 +12,16 @@ python3 benchmarks/shards/run.py --binary build/kernel/rdb-shard-bench --shards 
 ```
 
 Native API, closed-loop, identical trace and durability; per transaction reads paired counters (invariant), optional ordered range checks, or updates pair; count only acknowledged writes; verify exact final state and reopen with different shard count. Group commit 16/no artificial delay, checkpoint 256. Setup and verification excluded from timer; operation p99 includes begin/end and conflicts; wall TPS includes thread join, not setup/reopen. The read-only range flag selects the fraction by ordinal modulo 100, not an independent random trace. All data in memory, no SQL/protocol overhead in this comparison. Same process CPU affinity, no exclusive cores or explicit thread pinning. Hosted CI pilot is not architecture acceptance. Next: improve range merge, isolate global snapshot/GC/WAL contention, compare queue scheduling separately, then dedicated host and SQL benchmark with identical options.
+
+## K-way merge experiment
+
+Options.range_merge selects bounded (default, previous algorithm) or heap; CLI --range-merge bounded|heap. One shard retains the existing direct range implementation. For multiple shards, heap holds shared latches in ascending shard order for the statement, constructs one visible non-overridden cursor per shard, and merges using a priority queue and a separate ordered private-write cursor. Tombstones and private overrides are skipped; values (including empty blobs) copied only for emitted rows. Reverse ordering uses reverse iterators. At most O(shards) cursor/heap metadata plus output; O(log shards) heap work per emitted stored row, plus initial seeks and invisible/overridden entries. Compared with bounded algorithm's up to limit candidates per shard, heap stops globally at LIMIT. Locks remain held until the statement completes; long scans may delay the single writer and global publication. No state latch acquired while holding shard latches. This is a deliberate control, not a production default; short lock/page cursor variants and range partitioning are follow-up candidates. WAL, SI, shard hashing unchanged.
+
+Full SQL suite in three configurations: one shard, eight bounded, eight heap. Additional independent ordered-map oracle: 320 ranges x 2 directions x 6 limits x 2 historical/private snapshots = 7680 comparisons per configuration; empty values, binary keys, tombstones, insert/update/delete overlays, invalid bounds, pinned snapshots, concurrent writes/GC and repeatable ordered ranges. Existing crash suite repeated in heap mode.
+
+```bash
+./build/kernel/rdb-cli /tmp/rdb-demo --shards 8 --range-merge heap
+python3 benchmarks/shards/range.py --binary build/kernel/rdb-shard-bench --shards 4,8 --clients 1,8 --pairs 4096 --span 512 --writes 0,20 --limits 2,16,128 --ops 256 --trials 3 --out results/range-merge
+```
+
+All read transactions perform the existing pair point reads plus wide interval range, alternating direction. Up to 1024 candidate rows, LIMIT 2/16/128, same write/point trace and durability. 144 matched runs, verify exact range key order, pair equality and final/reopened state. Report median successful wall TPS and all-operation p99 across 3 short trials. Native API only; no physical-core reservation or production SLO claim. Prior shard comparison invocation remains compatible.
