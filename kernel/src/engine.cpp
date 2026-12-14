@@ -118,6 +118,19 @@ struct Engine::Impl{
         return shards.size()==1?0:std::hash<std::string>{}(k)%shards.size();
     }
     Shard& shard(const std::string& k)const{return *shards[shard_id(k)];}
+    std::pair<Sz,Sz> shard_span(const std::string& lower,const std::optional<std::string>& upper)const{
+        if(opts.split_keys.empty())return {0,shards.size()};
+        auto first=shard_id(lower);
+        Sz last=upper?static_cast<Sz>(std::lower_bound(opts.split_keys.begin(),opts.split_keys.end(),*upper)-opts.split_keys.begin())+1:shards.size();
+        return {first,last};
+    }
+    std::pair<Sz,Sz> prefix_span(const std::string& prefix)const{
+        std::string upper=prefix;
+        while(!upper.empty()&&static_cast<unsigned char>(upper.back())==255)upper.pop_back();
+        if(upper.empty())return shard_span(prefix,std::nullopt);
+        upper.back()=static_cast<char>(static_cast<unsigned char>(upper.back())+1);
+        return shard_span(prefix,upper);
+    }
     std::shared_mutex& read_mutex(const Shard& s)const{return shards.size()==1?state:s.mutex;}
     std::map<U,Sz> active;
     U published=0,base=0;
@@ -200,8 +213,9 @@ struct Engine::Impl{
                     };
                     for(const auto& k:r->guards)if(changed(k)){conflict=true;break;}
                     if(!conflict)for(const auto& prefix:r->prefix_guards){
-                        for(auto& s:shards){
-                            auto& rows=s->rows;
+                        auto [first,last]=prefix_span(prefix);
+                        for(Sz index=first;index<last;++index){
+                            auto& rows=shards[index]->rows;
                             for(auto i=rows.lower_bound(prefix);i!=rows.end()&&i->first.starts_with(prefix);++i){if(i->second.latest()>r->snapshot){conflict=true;break;}}
                             if(conflict)break;
                         }
@@ -250,13 +264,15 @@ Opt Engine::Transaction::read_blob(const std::string& k)const{
 }
 BlobWrites Engine::Transaction::scan_blob(const std::string& prefix)const{
     ensure();BlobWrites out;
-    for(auto& s:p->shards){std::shared_lock l(p->read_mutex(*s));for(auto i=s->rows.lower_bound(prefix);i!=s->rows.end()&&i->first.starts_with(prefix);++i)if(auto v=i->second.read(timestamp))out.emplace(i->first,v);}
+    auto [first,last]=p->prefix_span(prefix);
+    for(Sz index=first;index<last;++index){auto& s=p->shards[index];std::shared_lock l(p->read_mutex(*s));for(auto i=s->rows.lower_bound(prefix);i!=s->rows.end()&&i->first.starts_with(prefix);++i)if(auto v=i->second.read(timestamp))out.emplace(i->first,v);}
     for(auto i=writes.lower_bound(prefix);i!=writes.end()&&i->first.starts_with(prefix);++i){if(i->second)out[i->first]=i->second;else out.erase(i->first);}
     return out;
 }
 std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const std::string& lower,const std::string& upper,bool reverse,Sz limit)const{
     ensure();std::vector<std::pair<std::string,Blob>> out;
     if(lower>=upper||!limit)return out;
+    auto [shard_first,shard_last]=p->shard_span(lower,upper);
     if(p->shards.size()>1&&p->opts.range_merge==RangeMerge::paged){
         // A pinned transaction snapshot makes repeated seeks safe, even
         // across writer publication and GC. No iterators escape the latch.
@@ -289,7 +305,7 @@ std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const s
         auto less=[&](const std::string& a,const std::string& b){return reverse?a>b:a<b;};
         auto cmp=[&](Sz a,Sz b){return less(cursors[b].page[cursors[b].pos].first,cursors[a].page[cursors[a].pos].first);};
         std::priority_queue<Sz,std::vector<Sz>,decltype(cmp)> heap(cmp);
-        for(Sz i=0;i<cursors.size();++i){refill(i);if(!cursors[i].page.empty())heap.push(i);}
+        for(Sz i=shard_first;i<shard_last;++i){refill(i);if(!cursors[i].page.empty())heap.push(i);}
         auto merge=[&](auto w,auto end){
             auto skip=[&](){while(w!=end&&!w->second)++w;};skip();
             while(out.size()<limit&&(!heap.empty()||w!=end)){
@@ -313,12 +329,12 @@ std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const s
         // Lock shards in ascending order, never acquire state here.
         // The single writer holds at most one shard latch at a time.
         std::vector<std::shared_lock<std::shared_mutex>> held;
-        held.reserve(p->shards.size());
-        for(auto& shard:p->shards)held.emplace_back(shard->mutex);
+        held.reserve(shard_last-shard_first);
+        for(Sz i=shard_first;i<shard_last;++i)held.emplace_back(p->shards[i]->mutex);
         auto merge=[&](auto begin,auto end,auto private_begin,auto private_end,auto less){
             using Iterator=decltype(begin(*p->shards[0]));
             struct Cursor{Iterator it,last;const Blob* value=nullptr;};
-            std::vector<Cursor> cursors;cursors.reserve(p->shards.size());
+            std::vector<Cursor> cursors;cursors.reserve(shard_last-shard_first);
             auto advance=[&](Cursor& c){
                 c.value=nullptr;
                 for(;c.it!=c.last;++c.it){
@@ -328,7 +344,8 @@ std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const s
             };
             auto cmp=[&](Sz a,Sz b){return less(cursors[b].it->first,cursors[a].it->first);};
             std::priority_queue<Sz,std::vector<Sz>,decltype(cmp)> heap(cmp);
-            for(auto& shard:p->shards){
+            for(Sz i=shard_first;i<shard_last;++i){
+                auto& shard=p->shards[i];
                 cursors.push_back({begin(*shard),end(*shard)});
                 advance(cursors.back());
                 if(cursors.back().value)heap.push(cursors.size()-1);
@@ -365,7 +382,8 @@ std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const s
             if(best.size()>limit)best.erase(reverse?best.begin():std::prev(best.end()));
         };
         for(auto i=writes.lower_bound(lower);i!=writes.end()&&i->first<upper;++i)if(i->second)add(i->first,*i->second);
-        for(auto& s:p->shards){
+        for(Sz index=shard_first;index<shard_last;++index){
+            auto& s=p->shards[index];
             std::shared_lock l(s->mutex);
             auto first=s->rows.lower_bound(lower),last=s->rows.lower_bound(upper);
             auto collect=[&](auto i,auto end){
