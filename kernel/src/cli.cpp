@@ -5,13 +5,14 @@
 #include <string>
 int main(int argc,char** argv){
     try{
-        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap|paged] [--range-page N] [--split-key-hex HEX (repeat)] [--gc full|dirty] [--gc-budget N] [--short-publish 0|1] [--split-snapshots 0|1] [--short-writer 0|1] [--targeted-ack 0|1]\n";return 2;}
+        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap|paged|concat] [--range-page N] [--split-key-hex HEX (repeat)] [--gc full|dirty] [--gc-budget N] [--short-publish 0|1] [--split-snapshots 0|1] [--short-writer 0|1] [--targeted-ack 0|1]\n";return 2;}
         rdb::Options opts;
         for(int i=2;i<argc;i+=2){
             std::string key=argv[i],n=argv[i+1];
             if(key=="--range-merge"){
                 if(n=="heap")opts.range_merge=rdb::RangeMerge::heap;
                 else if(n=="paged")opts.range_merge=rdb::RangeMerge::paged;
+                else if(n=="concat")opts.range_merge=rdb::RangeMerge::concat;
                 else if(n=="bounded")opts.range_merge=rdb::RangeMerge::bounded;
                 else throw std::runtime_error("invalid range merge");
                 continue;
