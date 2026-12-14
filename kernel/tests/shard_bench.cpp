@@ -88,7 +88,7 @@ int main(int argc,char** argv)try{
         auto gc_after=e.diagnostics();gc_visits=gc_after.gc_visits-gc_before.gc_visits;gc_ns=gc_after.gc_ns-gc_before.gc_ns;gc_pending=gc_after.gc_pending;
         auto t=e.begin();for(size_t p=0;p<pairs;++p){U expected=0;for(auto& d:delta)expected+=d[p];check(t.read(key(2*p))==static_cast<rdb::Value>(expected)&&t.read(key(2*p+1))==static_cast<rdb::Value>(expected),"final delta");}
     }
-    {rdb::Engine e(argv[1],{16,0,256,shards==1?8:1});auto t=e.begin();for(size_t p=0;p<pairs;++p){U expected=0;for(auto& d:delta)expected+=d[p];check(t.read(key(2*p))==static_cast<rdb::Value>(expected)&&t.read(key(2*p+1))==static_cast<rdb::Value>(expected),"reopen delta");}}
+    {rdb::Engine e(argv[1],{16,0,256,shards==1?size_t{8}:size_t{1}});auto t=e.begin();for(size_t p=0;p<pairs;++p){U expected=0;for(auto& d:delta)expected+=d[p];check(t.read(key(2*p))==static_cast<rdb::Value>(expected)&&t.read(key(2*p+1))==static_cast<rdb::Value>(expected),"reopen delta");}}
     U committed=0,aborted=0,writes=0;std::vector<U> lat;
     for(auto& s:samples){check(s.size()==ops,"sample count");for(auto x:s){committed+=x.ok;aborted+=!x.ok;writes+=x.ok&&x.write;lat.push_back(x.elapsed);}}
     std::sort(lat.begin(),lat.end());check(syncs<=writes&&(!writes||syncs),"WAL sync count");
