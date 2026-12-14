@@ -134,6 +134,7 @@ struct Engine::Impl{
         return shard_span(prefix,upper);
     }
     std::shared_mutex& read_mutex(const Shard& s)const{return shards.size()==1?state:s.mutex;}
+    std::mutex registry; // used only in split snapshot mode
     std::map<U,Sz> active;
     U published=0,base=0;
     Sz live=0;
@@ -215,9 +216,9 @@ struct Engine::Impl{
     }
     void gc(){
         auto begin=std::chrono::steady_clock::now();sweep_visits=sweep_removed=sweep_pending=0;
-        if(shards.size()==1){std::unique_lock l(state);sweep(*shards[0],active.empty()?published:active.begin()->first);}
+        if(shards.size()==1){std::unique_lock l(state);sweep(*shards[0],horizon());}
         else{
-            U h;{std::shared_lock l(state);h=active.empty()?published:active.begin()->first;}
+            U h;{std::shared_lock l(state);h=horizon();}
             for(auto& s:shards){std::unique_lock l(s->mutex);sweep(*s,h);}
         }
         gc_visits.fetch_add(sweep_visits,std::memory_order_relaxed);
@@ -225,7 +226,24 @@ struct Engine::Impl{
         gc_pending.store(sweep_pending,std::memory_order_relaxed);
         gc_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count(),std::memory_order_relaxed);
     }
-    void release(U ts){std::unique_lock l(state);auto i=active.find(ts);check(i!=active.end(),"snapshot release");if(!--i->second)active.erase(i);}
+    // Caller holds state in shared/exclusive mode (exclusive in baseline
+    // for mutations). Split mode always acquires registry after state.
+    U horizon(){
+        std::unique_lock g(registry,std::defer_lock);if(opts.split_snapshots)g.lock();
+        return active.empty()?published:active.begin()->first;
+    }
+    U register_snapshot(){
+        if(opts.split_snapshots){
+            std::shared_lock l(state);std::lock_guard g(registry);
+            ++active[published];return published;
+        }
+        std::unique_lock l(state);++active[published];return published;
+    }
+    void release(U ts){
+        auto remove=[&](){auto i=active.find(ts);check(i!=active.end(),"snapshot release");if(!--i->second)active.erase(i);};
+        if(opts.split_snapshots){std::lock_guard g(registry);remove();}
+        else{std::unique_lock l(state);remove();}
+    }
     U submit(U ts,const BlobWrites& w,const std::set<std::string>& guards,const std::set<std::string>& prefixes){
         Request r{ts,w,guards,prefixes};std::unique_lock l(qm);check(!stop,"closed");queue.push_back(&r);work.notify_one();ack.wait(l,[&]{return r.done;});return r.lsn;
     }
@@ -302,7 +320,7 @@ Engine::Transaction::Transaction(std::shared_ptr<Impl> owner,Lsn ts):p(std::move
 Engine::Transaction::~Transaction(){if(open)close();}
 void Engine::Transaction::ensure()const{check(open,"transaction closed");}
 void Engine::Transaction::close(){open=false;writes.clear();p->release(timestamp);}
-Engine::Transaction Engine::begin(){std::unique_lock l(p->state);++p->active[p->published];return Transaction(p,p->published);}
+Engine::Transaction Engine::begin(){return Transaction(p,p->register_snapshot());}
 Lsn Engine::lsn()const{std::shared_lock l(p->state);return p->published;}
 Sz Engine::live_keys()const{std::shared_lock l(p->state);return p->live;}
 Opt Engine::Transaction::read_blob(const std::string& k)const{
