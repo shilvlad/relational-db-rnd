@@ -14,7 +14,13 @@ namespace {
 using namespace rdb;
 std::size_t test_shards=1;
 RangeMerge test_merge=RangeMerge::bounded;
-Options config(Options o={}){o.shards=test_shards;o.range_merge=test_merge;return o;}
+bool optimized=false,partitioned=false;
+Options config(Options o={}){
+    o.shards=test_shards;o.range_merge=test_merge;
+    if(optimized){o.range_page=3;o.dirty_gc=true;o.gc_budget=2;o.short_publish=true;o.split_snapshots=true;o.short_writer=true;o.targeted_ack=true;}
+    if(partitioned)o.split_keys={"b:1064","b:1128","b:1192","c:","k:18","p:1064","y:"};
+    return o;
+}
 void check(bool v,const char* msg){if(!v)throw std::runtime_error(msg);}
 template<class F>void fails(F f){bool failed=false;try{f();}catch(const std::runtime_error&){failed=true;}check(failed,"expected failure");}
 struct Temp{
@@ -379,7 +385,7 @@ void shard_ranges(){
         old.watch_prefix("p:");old.write("guarded",1);check(!old.commit().ok,"prefix conflict across shards");
     }
     // Same WAL format: reopen with a different in-memory shard count.
-    {auto o=config();o.shards=test_shards==1?8:1;Engine e(d.path,o);auto t=e.begin();check(t.read_blob("p:0999")=="new"&&!t.read_blob(keys[0])&&t.read_blob(keys[2])=="changed"&&t.scan_blob("p:").size()==126,"repartition recovery");}
+    {auto o=config();o.shards=test_shards==1?8:1;o.split_keys.clear();Engine e(d.path,o);auto t=e.begin();check(t.read_blob("p:0999")=="new"&&!t.read_blob(keys[0])&&t.read_blob(keys[2])=="changed"&&t.scan_blob("p:").size()==126,"repartition recovery");}
 }
 void differential_ranges(){
     Temp d;
@@ -412,6 +418,37 @@ void differential_ranges(){
     }
     now.rollback();old.rollback();
 }
+void partition_and_gc(){
+    Temp d;
+    Options o{8,0,8,4};o.range_merge=RangeMerge::paged;o.range_page=1;
+    o.split_keys={"b",std::string("b\xff",2),std::string("\xff",1)};
+    o.dirty_gc=true;o.gc_budget=1;o.short_publish=true;o.split_snapshots=true;o.short_writer=true;o.targeted_ack=true;
+    {
+        auto invalid=o;invalid.split_keys={"b","a","c"};fails([&]{Engine e(d.path,invalid);});
+        invalid=o;invalid.split_keys.pop_back();fails([&]{Engine e(d.path,invalid);});
+        invalid=o;invalid.dirty_gc=false;fails([&]{Engine e(d.path,invalid);});
+    }
+    {
+        Engine e(d.path,o);
+        std::string ff(1,static_cast<char>(255)),bff="b"+ff;
+        BlobWrites initial={{"a","0"},{"b","1"},{"ba","2"},{bff,"3"},{bff+ff,"4"},{ff,"5"},{ff+"x","6"}};
+        {auto t=e.begin();t.apply_blob(initial);check(t.commit().ok,"split boundaries fixture");}
+        auto old=e.begin();
+        auto guarded=e.begin();guarded.watch_prefix(bff);guarded.write_blob("a","guard");
+        {auto t=e.begin();t.erase(bff);t.write_blob(bff+"q","new");check(t.commit().ok,"split prefix mutation");}
+        check(!guarded.commit().ok,"split prefix phantom");
+        for(int i=0;i<12;++i){auto t=e.begin();t.write_blob("b",std::to_string(i));t.erase("ba");check(t.commit().ok,"pinned GC writes");}
+        check(old.scan_blob("")==initial,"dirty GC preserves entire pinned snapshot");
+        check(old.scan_blob(ff).size()==2&&old.scan_blob(bff).size()==2,"unsigned byte prefix pruning");
+        check(old.range_blob("b",bff,false,10)==std::vector<std::pair<std::string,Blob>>{{"b","1"},{"ba","2"}},"exclusive split upper");
+        check(old.range_blob(bff,ff,true,10)==std::vector<std::pair<std::string,Blob>>{{bff+ff,"4"},{bff,"3"}},"inclusive split lower");
+        old.rollback();
+        for(int i=0;i<24;++i){auto t=e.begin();t.write_blob("a",std::to_string(i));check(t.commit().ok,"GC progress");}
+        auto m=e.diagnostics();check(m.gc_visits>0&&m.gc_removed>=12,"dirty GC diagnostics");
+        auto t=e.begin();check(!t.read_blob("ba")&&!t.read_blob(bff)&&t.read_blob(bff+"q")=="new","tombstone GC latest");
+    }
+    {auto p=o;p.split_keys.clear();p.shards=8;Engine e(d.path,p);auto t=e.begin();check(t.read_blob("a")=="23"&&t.read_blob("b")=="11"&&!t.read_blob("ba"),"partition to hash recovery");}
+}
 void concurrent(){
     Temp d;std::vector<std::vector<unsigned>> totals(4,std::vector<unsigned>(16));
     {
@@ -436,4 +473,4 @@ void concurrent(){
     {Engine e(d.path,config());auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"concurrent replay");}}
 }
 }
-int main(int argc,char** argv){try{if(argc>=2)test_shards=std::stoull(argv[1]);if(argc>=3&&std::string(argv[2])=="heap")test_merge=RangeMerge::heap;dynamic_keys();sql();typed();indexes();queries();legacy_indexes();ordered_indexes();joins();shard_ranges();differential_ranges();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv){try{if(argc>=2)test_shards=std::stoull(argv[1]);if(argc>=3){std::string mode=argv[2];if(mode=="heap")test_merge=RangeMerge::heap;else if(mode=="paged")test_merge=RangeMerge::paged;else if(mode=="optimized"||mode=="partitioned"){test_merge=RangeMerge::paged;optimized=true;partitioned=mode=="partitioned";}}dynamic_keys();sql();typed();indexes();queries();legacy_indexes();ordered_indexes();joins();shard_ranges();differential_ranges();partition_and_gc();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
