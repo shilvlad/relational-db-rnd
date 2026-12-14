@@ -67,7 +67,8 @@ int main(int argc,char** argv)try{
     std::vector<Group> groups(G);
     for(size_t g=0;g<G;++g){auto& a=groups[g];a.owner=shard(g,0);a.cross=g%2&&W>1;
         for(size_t i=0;i<width;++i){auto w=shard(g,i);a.rows[i]=&rows[w][offsets[w]++];a.locks[i]=(g*width+i)%stripes;}
-        std::sort(a.locks.begin(),a.locks.begin()+width);a.lock_count=std::unique(a.locks.begin(),a.locks.begin()+width)-a.locks.begin();
+        for(size_t i=1;i<width;++i)for(size_t j=i;j>0&&a.locks[j]<a.locks[j-1];--j)std::swap(a.locks[j],a.locks[j-1]);
+        a.lock_count=std::unique(a.locks.begin(),a.locks.begin()+width)-a.locks.begin();
     }
     auto locks=std::make_unique<Stripe[]>(stripes);
     std::vector<std::unique_ptr<Ring>> rings;
