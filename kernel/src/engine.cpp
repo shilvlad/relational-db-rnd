@@ -113,7 +113,11 @@ struct Engine::Impl{
     Options opts;
     mutable std::shared_mutex state;
     std::vector<std::unique_ptr<Shard>> shards;
-    Shard& shard(const std::string& k)const{return *shards[shards.size()==1?0:std::hash<std::string>{}(k)%shards.size()];}
+    Sz shard_id(const std::string& k)const{
+        if(!opts.split_keys.empty())return std::upper_bound(opts.split_keys.begin(),opts.split_keys.end(),k)-opts.split_keys.begin();
+        return shards.size()==1?0:std::hash<std::string>{}(k)%shards.size();
+    }
+    Shard& shard(const std::string& k)const{return *shards[shard_id(k)];}
     std::shared_mutex& read_mutex(const Shard& s)const{return shards.size()==1?state:s.mutex;}
     std::map<U,Sz> active;
     U published=0,base=0;
@@ -126,6 +130,13 @@ struct Engine::Impl{
     std::thread writer;
     Impl(const std::filesystem::path& d,Options o):dir(d),path(d/"data.rdb"),temp(d/"checkpoint.tmp"),lock(::open((d/"LOCK").c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0600)),opts(o){
         check(opts.batch>=1&&opts.batch<=1024&&opts.wait_us<=1000000&&opts.shards>=1&&opts.shards<=64&&opts.range_page>=1&&opts.range_page<=256,"invalid options");
+        if(!opts.split_keys.empty()){
+            check(opts.split_keys.size()+1==opts.shards,"split count must equal shards minus one");
+            for(Sz i=0;i<opts.split_keys.size();++i){
+                key_check(opts.split_keys[i]);
+                check(i==0||opts.split_keys[i-1]<opts.split_keys[i],"split keys must increase");
+            }
+        }
         for(Sz i=0;i<opts.shards;++i)shards.push_back(std::make_unique<Shard>());
         if(::flock(lock.fd,LOCK_EX|LOCK_NB))ioerr("database lock");
         if(std::filesystem::exists(path)){
