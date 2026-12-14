@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -46,6 +47,8 @@ public:
         void write(const std::string&,Value);
         std::optional<Blob> read_blob(const std::string&)const;
         BlobWrites scan_blob(const std::string&)const;
+        // Visitor runs under a shard read latch; must not call engine/transaction APIs.
+        void visit_prefix(const std::string&,const std::function<void(const std::string&,const Blob&)>&)const;
         // Half-open bytewise range; merge snapshot and local writes in key order.
         std::vector<std::pair<std::string,Blob>> range_blob(const std::string& lower,const std::string& upper,bool reverse,std::size_t limit)const;
         void write_blob(const std::string&,Blob);
