@@ -26,18 +26,18 @@ def line_with_deadline(stream, seconds=15):
         result.extend(byte)
     raise RuntimeError("oversized probe response")
 
-def trial(binary, root, merge):
+def trial(binary, root, merge, scenario):
     env = os.environ.copy()
     env.pop("RDB_FAULT", None)
     root.mkdir()
     def run(action):
-        subprocess.run([binary, str(root), action, merge], env=env,
+        subprocess.run([binary, str(root), action, merge, scenario], env=env,
                        check=True, timeout=30)
     run("seed")
     fault_env = env | {"RDB_FAULT": "install-partial"}
     # Unbuffered pipes: select/read must not compete with buffered readline.
     with tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen([binary, str(root), "probe", merge],
+        proc = subprocess.Popen([binary, str(root), "probe", merge, scenario],
                                 env=fault_env, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=err, bufsize=0)
         try:
@@ -61,7 +61,7 @@ def trial(binary, root, merge):
             proc.stdout.close()
         require(proc.returncode == -9, "probe was not killed by SIGKILL")
     run("recover")
-    print(f"PASS {merge}: old/new snapshots, partial-install SIGKILL, recovery and append",
+    print(f"PASS {merge}/{scenario}: old/new snapshots, partial-install SIGKILL, recovery and append",
           flush=True)
 
 if __name__ == "__main__":
@@ -69,5 +69,6 @@ if __name__ == "__main__":
     binary = str(pathlib.Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory(prefix="rdb-publish-") as directory:
         for mode in ("bounded", "heap", "paged"):
-            trial(binary, pathlib.Path(directory) / mode, mode)
-    print("PASS 3 deterministic live publication/recovery cases", flush=True)
+            for scenario in ("update", "insert", "delete"):
+                trial(binary, pathlib.Path(directory) / (mode + "-" + scenario), mode, scenario)
+    print("PASS 9 deterministic live publication/recovery cases", flush=True)
