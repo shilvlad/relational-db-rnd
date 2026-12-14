@@ -106,7 +106,7 @@ struct Cell{
     void gc(U h){while(versions.size()>1&&versions[1].ts<=h)versions.pop_front();}
 };
 struct Shard{mutable std::shared_mutex mutex;std::map<std::string,Cell> rows;std::deque<std::string> dirty;};
-struct Request{U snapshot;const BlobWrites& writes;const std::set<std::string>& guards;const std::set<std::string>& prefix_guards;bool done=false;U lsn=0;};
+struct Request{U snapshot;const BlobWrites& writes;const std::set<std::string>& guards;const std::set<std::string>& prefix_guards;bool done=false;U lsn=0;std::condition_variable ready{};};
 }
 struct Engine::Impl{
     std::filesystem::path dir,path,temp;
@@ -251,7 +251,7 @@ struct Engine::Impl{
         else{std::unique_lock l(state);remove();}
     }
     U submit(U ts,const BlobWrites& w,const std::set<std::string>& guards,const std::set<std::string>& prefixes){
-        Request r{ts,w,guards,prefixes};std::unique_lock l(qm);check(!stop,"closed");queue.push_back(&r);work.notify_one();ack.wait(l,[&]{return r.done;});return r.lsn;
+        Request r{ts,w,guards,prefixes};std::unique_lock l(qm);check(!stop,"closed");queue.push_back(&r);work.notify_one();if(opts.targeted_ack)r.ready.wait(l,[&]{return r.done;});else ack.wait(l,[&]{return r.done;});return r.lsn;
     }
     void loop(){
         std::vector<Request*> batch,accepted;std::vector<uint8_t> bytes;
@@ -312,7 +312,16 @@ struct Engine::Impl{
                 }
                 fault("published");
             }
-            {std::lock_guard l(qm);for(auto* r:batch)r->done=true;}ack.notify_all();
+            {
+                std::lock_guard l(qm);
+                for(auto* r:batch){
+                    r->done=true;
+                    // Notify before releasing qm; the request lives on
+                    // the submitting thread's stack and may die afterwards.
+                    if(opts.targeted_ack)r->ready.notify_one();
+                }
+            }
+            if(!opts.targeted_ack)ack.notify_all();
             if(opts.checkpoint_every&&published-base>=opts.checkpoint_every)checkpoint();
             gc();
         }
