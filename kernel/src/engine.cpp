@@ -183,7 +183,13 @@ struct Engine::Impl{
     }
     void checkpoint(){
         BlobWrites w;U ts;
-        {std::shared_lock l(state);ts=published;for(auto& s:shards)for(const auto& [k,c]:s->rows)if(auto v=c.current())w.emplace(k,v);}
+        {
+            // The coordinator is the only mutator; checkpoint capture
+            // and validation run on it, never concurrently with install/GC.
+            std::shared_lock l(state,std::defer_lock);if(!opts.short_writer)l.lock();
+            ts=published;
+            for(const auto& s:shards)for(const auto& [k,c]:s->rows)if(auto* v=c.visible(ts))w.emplace(k,*v);
+        }
         replace(ts,w,true);
     }
     void install(Shard& s,const std::string& k,U ts,const Opt& v){
@@ -255,7 +261,7 @@ struct Engine::Impl{
              batch.clear();while(!queue.empty()&&batch.size()<opts.batch){batch.push_back(queue.front());queue.pop_front();}}
             accepted.clear();bytes.clear();U next;Sz next_live;std::unordered_set<std::string> touched;
             {
-                std::shared_lock l(state);next=published;next_live=live;
+                std::shared_lock l(state,std::defer_lock);if(!opts.short_writer)l.lock();next=published;next_live=live;
                 for(auto* r:batch){
                     bool conflict=false;auto proposed=static_cast<int64_t>(next_live);
                     auto changed=[&](const std::string& k){
