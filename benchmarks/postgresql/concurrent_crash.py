@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Crash with multiple concurrent SQL sessions, independent commit oracle."""
 import argparse,csv,json,pathlib,random,socket,struct,subprocess,tempfile,time,platform,os,statistics
-from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier,Thread
 from crash import Postgres,require,put,commit,verify,now,rdb_client,pg_lsn,ints
 from run import Client,percentile
 P=pathlib.Path
@@ -44,9 +43,16 @@ def run_parallel(clients,fn):
     gate=Barrier(len(clients),timeout=30)
     def task(i,c):
         gate.wait();return fn(i,c)
-    with ThreadPoolExecutor(max_workers=len(clients)) as pool:
-        futures=[pool.submit(task,i,c) for i,c in enumerate(clients)]
-        return [f.result(timeout=90) for f in futures]
+    results=[None]*len(clients);errors=[None]*len(clients)
+    def worker(i,c):
+        try:results[i]=task(i,c)
+        except BaseException as e:errors[i]=e
+    threads=[Thread(target=worker,args=(i,c)) for i,c in enumerate(clients)]
+    for t in threads:t.start()
+    for t in threads:t.join()
+    for e in errors:
+        if e is not None:raise e
+    return results
 def trial(a,kind,n,cp,stage,delay,root):
     data=root/"rdb";data.mkdir()
     pg=None;rdb=None;admin=None;workers=[];recovered=None
