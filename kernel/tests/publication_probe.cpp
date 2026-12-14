@@ -14,7 +14,7 @@ void snapshot(Engine::Transaction& t,Value expected){
     check(t.read("a")==expected&&t.read("z")==expected,"partial point visibility");
     auto scan=t.scan("");check(scan==Writes{{"a",expected},{"z",expected}},"partial scan visibility");
     auto asc=t.range_blob("a","zz",false,2),desc=t.range_blob("a","zz",true,2);
-    check(asc.size()==2&&desc.size()==2&&asc[0].first=="a"&&asc[1].first=="z"&&desc[0]==asc[1]&&desc[1]==asc[0]&&asc[0].second==asc[1].second,"partial ordered range");
+    check(asc.size()==2&&desc.size()==2&&asc[0].first=="a"&&asc[1].first=="z"&&desc[0]==asc[1]&&desc[1]==asc[0]&&t.read_blob("a")==asc[0].second&&t.read_blob("z")==asc[1].second,"partial ordered range");
 }
 Options config(const std::string& mode){
     Options o{16,0,0,2};
