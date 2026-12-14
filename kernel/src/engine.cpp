@@ -125,7 +125,7 @@ struct Engine::Impl{
     bool stop=false;
     std::thread writer;
     Impl(const std::filesystem::path& d,Options o):dir(d),path(d/"data.rdb"),temp(d/"checkpoint.tmp"),lock(::open((d/"LOCK").c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0600)),opts(o){
-        check(opts.batch>=1&&opts.batch<=1024&&opts.wait_us<=1000000&&opts.shards>=1&&opts.shards<=64,"invalid options");
+        check(opts.batch>=1&&opts.batch<=1024&&opts.wait_us<=1000000&&opts.shards>=1&&opts.shards<=64&&opts.range_page>=1&&opts.range_page<=256,"invalid options");
         for(Sz i=0;i<opts.shards;++i)shards.push_back(std::make_unique<Shard>());
         if(::flock(lock.fd,LOCK_EX|LOCK_NB))ioerr("database lock");
         if(std::filesystem::exists(path)){
@@ -246,6 +246,57 @@ BlobWrites Engine::Transaction::scan_blob(const std::string& prefix)const{
 std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const std::string& lower,const std::string& upper,bool reverse,Sz limit)const{
     ensure();std::vector<std::pair<std::string,Blob>> out;
     if(lower>=upper||!limit)return out;
+    if(p->shards.size()>1&&p->opts.range_merge==RangeMerge::paged){
+        // A pinned transaction snapshot makes repeated seeks safe, even
+        // across writer publication and GC. No iterators escape the latch.
+        using Entry=std::pair<std::string,Blob>;
+        struct Cursor{std::vector<Entry> page;Sz pos=0;std::optional<std::string> last;bool exhausted=false;};
+        std::vector<Cursor> cursors(p->shards.size());
+        auto refill=[&](Sz id){
+            auto& c=cursors[id];c.page.clear();c.pos=0;
+            if(c.exhausted)return;
+            auto& shard=*p->shards[id];
+            std::shared_lock latch(shard.mutex);
+            const auto& rows=shard.rows;
+            Sz count=std::min(p->opts.range_page,limit-out.size());
+            auto collect=[&](auto i,auto end){
+                for(;i!=end&&c.page.size()<count;++i){
+                    if(writes.contains(i->first))continue;
+                    if(auto* v=i->second.visible(timestamp))c.page.emplace_back(i->first,*v);
+                }
+                c.exhausted=i==end;
+            };
+            if(reverse){
+                auto first=c.last?rows.lower_bound(*c.last):rows.lower_bound(upper);
+                collect(std::make_reverse_iterator(first),std::make_reverse_iterator(rows.lower_bound(lower)));
+            }else{
+                auto first=c.last?rows.upper_bound(*c.last):rows.lower_bound(lower);
+                collect(first,rows.lower_bound(upper));
+            }
+            if(!c.page.empty())c.last=c.page.back().first;
+        };
+        auto less=[&](const std::string& a,const std::string& b){return reverse?a>b:a<b;};
+        auto cmp=[&](Sz a,Sz b){return less(cursors[b].page[cursors[b].pos].first,cursors[a].page[cursors[a].pos].first);};
+        std::priority_queue<Sz,std::vector<Sz>,decltype(cmp)> heap(cmp);
+        for(Sz i=0;i<cursors.size();++i){refill(i);if(!cursors[i].page.empty())heap.push(i);}
+        auto merge=[&](auto w,auto end){
+            auto skip=[&](){while(w!=end&&!w->second)++w;};skip();
+            while(out.size()<limit&&(!heap.empty()||w!=end)){
+                if(w!=end&&(heap.empty()||less(w->first,cursors[heap.top()].page[cursors[heap.top()].pos].first))){
+                    out.emplace_back(w->first,*w->second);++w;skip();
+                }else{
+                    auto i=heap.top();heap.pop();auto& c=cursors[i];
+                    out.push_back(std::move(c.page[c.pos++]));
+                    if(out.size()==limit)break;
+                    if(c.pos==c.page.size())refill(i);
+                    if(c.pos<c.page.size())heap.push(i);
+                }
+            }
+        };
+        auto b=writes.lower_bound(lower),e=writes.lower_bound(upper);
+        if(reverse)merge(std::make_reverse_iterator(e),std::make_reverse_iterator(b));else merge(b,e);
+        return out;
+    }
     if(p->shards.size()>1&&p->opts.range_merge==RangeMerge::heap){
         // Keep iterators and version references valid for this statement.
         // Lock shards in ascending order, never acquire state here.
