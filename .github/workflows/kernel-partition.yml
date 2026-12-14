@@ -1,0 +1,29 @@
+name: Kernel partition advisor and concat
+on:
+  pull_request:
+    paths:
+      - 'kernel/**'
+      - 'benchmarks/partition/**'
+      - '.github/workflows/kernel-partition.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s benchmarks/partition -p 'test_*.py' -v
+      - run: cmake -S kernel -B build/kernel -DCMAKE_BUILD_TYPE=Release && cmake --build build/kernel -j2
+      - run: ctest --test-dir build/kernel --output-on-failure -R 'kernel-concat'
+      - run: |
+          root=$(mktemp -d)
+          trap 'rm -rf "$root"' EXIT
+          build/kernel/rdb-partition-range-probe "$root"
+      - run: python3 benchmarks/partition/run.py --binary build/kernel/rdb-partition-native --out results/partition --pairs 512 --span 128 --ops 64 --trials 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: partition-advisor-results
+          path: results/partition/
