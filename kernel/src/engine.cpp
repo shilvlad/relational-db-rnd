@@ -161,6 +161,9 @@ struct Engine::Impl{
     std::deque<Request*> queue;
     bool stop=false;
     std::thread writer;
+    struct PendingCheckpoint{U lsn=0;off_t offset=0;std::future<Sz> image;};
+    PendingCheckpoint pending_checkpoint;
+    U checkpoint_attempt=0;
     Impl(const std::filesystem::path& d,Options o):dir(d),path(d/"data.rdb"),temp(d/"checkpoint.tmp"),lock(::open((d/"LOCK").c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0600)),opts(o){
         check(opts.batch>=1&&opts.batch<=1024&&opts.wait_us<=1000000&&opts.shards>=1&&opts.shards<=64&&opts.range_page>=1&&opts.range_page<=256,"invalid options");
         check(opts.idle_gc_ms<=60000,"idle GC interval");
@@ -186,7 +189,15 @@ struct Engine::Impl{
         }else replace(0,{},false);
         writer=std::thread([this]{loop();});
     }
-    ~Impl(){{std::lock_guard g(qm);stop=true;}work.notify_one();writer.join();}
+    ~Impl(){
+        {std::lock_guard g(qm);stop=true;}work.notify_one();writer.join();
+        // Unpublished temp image is not needed for durability; the old WAL
+        // already includes every ACK. Join the worker before freeing state.
+        if(pending_checkpoint.image.valid()){
+            pending_checkpoint.image.get();
+            if(::unlink(temp.c_str())&&errno!=ENOENT)std::terminate();
+        }
+    }
     void replace(U ts,const BlobWrites& w,bool inject){
         if(::unlink(temp.c_str())&&errno!=ENOENT)ioerr("unlink temp");
         FD next(::open(temp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600));
@@ -198,8 +209,8 @@ struct Engine::Impl{
         file=std::make_unique<FD>(::open(path.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC));base=ts;
         if(inject){checkpoint_bytes.fetch_add(b.size(),std::memory_order_relaxed);checkpoints.fetch_add(1,std::memory_order_relaxed);}
     }
-    void checkpoint(){
-        BlobWrites w;U ts;
+    BlobWrites capture_checkpoint(U& ts){
+        BlobWrites w;
         {
             // The coordinator is the only mutator; checkpoint capture
             // and validation run on it, never concurrently with install/GC.
@@ -207,7 +218,63 @@ struct Engine::Impl{
             ts=published;
             for(const auto& s:shards)for(const auto& [k,c]:s->rows)if(auto* v=c.visible(ts))w.emplace(k,*v);
         }
-        replace(ts,w,true);
+        return w;
+    }
+    void checkpoint(){
+        U ts=0;auto w=capture_checkpoint(ts);replace(ts,w,true);
+    }
+    void start_background_checkpoint(){
+        check(!pending_checkpoint.image.valid(),"checkpoint already active");
+        U ts=0;auto w=capture_checkpoint(ts);
+        auto offset=::lseek(file->fd,0,SEEK_END);if(offset<0)ioerr("checkpoint offset");
+        if(::unlink(temp.c_str())&&errno!=ENOENT)ioerr("unlink temp");
+        pending_checkpoint.lsn=ts;pending_checkpoint.offset=offset;checkpoint_attempt=ts;
+        pending_checkpoint.image=std::async(std::launch::async,[this,ts,w=std::move(w)]{
+            auto t=tick();
+            auto b=encode(image_magic,ts,w);
+            FD out(::open(temp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600));
+            write_all(out.fd,b.data(),b.size());fault("checkpoint-written");sync(out.fd);fault("checkpoint-synced");
+            elapsed(background_time,t);return b.size();
+        });
+    }
+    void finish_background_checkpoint(){
+        auto& pending=pending_checkpoint;
+        if(!pending.image.valid()||pending.image.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+        auto t=tick();Sz image_bytes=pending.image.get();
+        // Only the coordinator writes or replaces data.rdb. All frames
+        // appended since capture are complete and durable at this boundary.
+        auto end=::lseek(file->fd,0,SEEK_END);if(end<0)ioerr("checkpoint end");
+        check(end>=pending.offset,"checkpoint suffix bounds");
+        constexpr off_t max_catchup=16*1024*1024;
+        if(end-pending.offset>max_catchup){
+            if(::unlink(temp.c_str()))ioerr("discard checkpoint");
+            checkpoint_attempt=published;count(skipped,1);elapsed(checkpoint_time,t);return;
+        }
+        FD in(::open(path.c_str(),O_RDONLY|O_CLOEXEC));
+        FD out(::open(temp.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC));
+        if(::lseek(in.fd,pending.offset,SEEK_SET)<0)ioerr("checkpoint seek");
+        std::array<uint8_t,65536> buffer{};
+        auto remaining=end-pending.offset;
+        while(remaining){
+            auto n=static_cast<Sz>(std::min<off_t>(remaining,buffer.size()));
+            check(read_some(in.fd,buffer.data(),n)==n,"checkpoint short suffix");
+            write_all(out.fd,buffer.data(),n);remaining-=n;
+        }
+        fault("checkpoint-tail-written");sync(out.fd);fault("checkpoint-tail-synced");
+        if(::rename(temp.c_str(),path.c_str()))ioerr("rename checkpoint");
+        fault("checkpoint-renamed");sync_dir(dir);fault("checkpoint-dir-synced");
+        file=std::make_unique<FD>(::open(path.c_str(),O_WRONLY|O_APPEND|O_CLOEXEC));
+        base=pending.lsn;
+        checkpoint_bytes.fetch_add(image_bytes+static_cast<Sz>(end-pending.offset),std::memory_order_relaxed);
+        checkpoints.fetch_add(1,std::memory_order_relaxed);elapsed(checkpoint_time,t);
+    }
+    void maintenance(){
+        if(opts.background_checkpoint){
+            finish_background_checkpoint();
+            if(opts.checkpoint_every&&!pending_checkpoint.image.valid()&&published-std::max(base,checkpoint_attempt)>=opts.checkpoint_every){
+                auto t=tick();start_background_checkpoint();elapsed(checkpoint_time,t);
+            }
+        }else if(opts.checkpoint_every&&published-base>=opts.checkpoint_every){auto t=tick();checkpoint();elapsed(checkpoint_time,t);}
     }
     void install(Shard& s,const std::string& k,U ts,const Opt& v){
         auto& cell=s.rows[k];cell.versions.push_back({ts,v});
@@ -273,7 +340,18 @@ struct Engine::Impl{
     void loop(){
         std::vector<Request*> batch,accepted;std::vector<uint8_t> bytes;
         for(;;){
-            {std::unique_lock l(qm);work.wait(l,[&]{return stop||!queue.empty();});if(queue.empty())break;
+            {
+             std::unique_lock l(qm);
+             if(pending_checkpoint.image.valid()||opts.idle_gc_ms){
+                 auto interval=pending_checkpoint.image.valid()?1:opts.idle_gc_ms;
+                 work.wait_for(l,std::chrono::milliseconds(interval),[&]{return stop||!queue.empty();});
+             }else work.wait(l,[&]{return stop||!queue.empty();});
+             if(queue.empty()){
+                 if(stop)break;
+                 l.unlock();maintenance();
+                 if(opts.idle_gc_ms&&gc_pending.load(std::memory_order_relaxed))gc();
+                 continue;
+             }
              if(opts.wait_us&&queue.size()<opts.batch&&!stop)work.wait_until(l,std::chrono::steady_clock::now()+std::chrono::microseconds(opts.wait_us),[&]{return stop||queue.size()>=opts.batch;});
              batch.clear();while(!queue.empty()&&batch.size()<opts.batch){batch.push_back(queue.front());queue.pop_front();}}
             count(batches,1);count(requests,batch.size());if(opts.profile_commits)for(auto* r:batch)elapsed(queue_time,r->queued);
@@ -349,9 +427,10 @@ struct Engine::Impl{
                     if(opts.targeted_ack)r->ready.notify_one();
                 }
             }
-            if(!opts.targeted_ack)ack.notify_all();elapsed(ack_time,phase_start);
-            if(opts.checkpoint_every&&published-base>=opts.checkpoint_every){auto t=tick();checkpoint();elapsed(checkpoint_time,t);}
-            gc();
+            if(!opts.targeted_ack)ack.notify_all();
+            elapsed(ack_time,phase_start);
+            maintenance();
+            if(!opts.dirty_gc||!accepted.empty()||gc_pending.load(std::memory_order_relaxed))gc();
         }
     }
 };
