@@ -338,7 +338,7 @@ std::map<Value,Row> select_rows(Engine::Transaction& tx,const std::string& t,con
     }else if(p.access==Access::ordered){
         for(auto& [id,row]:ordered_rows(tx,t,s,filters,p,false,std::numeric_limits<std::size_t>::max(),stats))rows.emplace(id,std::move(row));
     }else if(p.access==Access::full){
-        for(const auto& [k,b]:tx.scan_blob(prefix(t)))visit(k,*b);
+        tx.visit_prefix(prefix(t),visit);
     }
     return rows;
 }
@@ -412,6 +412,7 @@ struct Join{
     std::size_t lc=0,rc=0;
     bool outer=false;
     JoinKind kind=JoinKind::hash;
+    bool explicit_kind=false;
 };
 struct JoinStats{std::size_t left_rows=0,right_rows=0,comparisons=0,probes=0,index_entries=0,joined=0;};
 constexpr std::size_t join_row_limit=65536,join_work_limit=20000000,join_bytes_limit=128*1024*1024;
@@ -430,16 +431,25 @@ struct FieldHash{
         },f)^f.index();
     }
 };
-std::map<Value,Row> join_rows(Engine::Transaction& tx,const Join& j,const Predicates& filters,JoinStats& stats){
-    auto left=select_rows(tx,j.left,j.ls,{},Plan{});
+template<class Consumer>void visit_join_rows(Engine::Transaction& tx,const Join& j,const Predicates& filters,JoinStats& stats,Consumer consume){
+    Predicates left_filters,right_filters;
+    // Keep outer-join null extension semantics. Only push filters to
+    // the right for implicit inner hash joins; explicit methods unchanged.
+    if(!j.outer&&!j.explicit_kind&&j.kind==JoinKind::hash){
+        for(auto f:filters){
+            if(f.col<j.ls.columns.size())left_filters.push_back(std::move(f));
+            else{f.col-=j.ls.columns.size();right_filters.push_back(std::move(f));}
+        }
+    }
+    auto left=select_rows(tx,j.left,j.ls,left_filters,plan(j.ls,left_filters));
     stats.left_rows=left.size();
     std::map<Value,Row> right;
     std::unordered_map<Field,std::vector<const Row*>,FieldHash> hash;
     if(j.kind!=JoinKind::index){
-        right=select_rows(tx,j.right,j.rs,{},Plan{});stats.right_rows=right.size();
+        ScanStats scan;right=select_rows(tx,j.right,j.rs,right_filters,plan(j.rs,right_filters),&scan);stats.right_rows=scan.visited;stats.index_entries=scan.index_entries;
         if(j.kind==JoinKind::hash)for(const auto& [id,row]:right){(void)id;if(!is_null(row[j.rc]))hash[row[j.rc]].push_back(&row);}
     }
-    std::map<Value,Row> result;std::size_t bytes=0;
+    std::size_t bytes=0;
     auto emit=[&](const Row& a,const Row* b){
         require(stats.joined<join_row_limit,"join output row limit");++stats.joined;
         Row row=a;
@@ -447,7 +457,7 @@ std::map<Value,Row> join_rows(Engine::Transaction& tx,const Join& j,const Predic
         if(!matches(row,filters))return;
         bytes+=row.size()*sizeof(Field);for(const auto& f:row)if(auto v=std::get_if<std::string>(&f))bytes+=v->size();
         require(bytes<=join_bytes_limit,"join materialization byte limit");
-        result.emplace(static_cast<Value>(stats.joined),std::move(row));
+        consume(static_cast<Value>(stats.joined),std::move(row));
     };
     for(const auto& [id,a]:left){
         (void)id;const auto& v=a[j.lc];bool matched=false;
@@ -470,7 +480,11 @@ std::map<Value,Row> join_rows(Engine::Transaction& tx,const Join& j,const Predic
         }
         if(j.outer&&!matched)emit(a,nullptr);
     }
-    return result;
+}
+std::map<Value,Row> join_rows(Engine::Transaction& tx,const Join& j,const Predicates& filters,JoinStats& stats){
+    std::map<Value,Row> rows;
+    visit_join_rows(tx,j,filters,stats,[&](Value id,Row row){rows.emplace(id,std::move(row));});
+    return rows;
 }
 std::string unqualified(const std::string& n){auto i=n.find('.');return i==std::string::npos?n:n.substr(i+1);}
 
@@ -508,6 +522,7 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
         require(lt==rtype||(numeric(lt)&&numeric(rtype)),"incompatible join column types");
         j.kind=indexed_join(j.rs,j.rc)?JoinKind::index:JoinKind::hash;
         if(p.take("using")){
+            j.explicit_kind=true;
             if(p.take("nested"))j.kind=JoinKind::nested;
             else if(p.take("hash"))j.kind=JoinKind::hash;
             else{p.expect("index");j.kind=JoinKind::index;}
@@ -524,6 +539,10 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
         proj.push_back({item.agg,col,item.star,std::move(label)});
     }
     auto filters=predicates(p,s);
+    // For broad inner joins with right-side filtering, build a hash table
+    // of filtered right rows rather than performing repeated index probes.
+    // Explicit USING remains a reproducible research override.
+    if(join&&!join->outer&&!join->explicit_kind&&std::any_of(filters.begin(),filters.end(),[&](const auto& f){return f.col>=join->ls.columns.size();}))join->kind=JoinKind::hash;
     std::vector<std::size_t> groups;
     if(p.take("group")){
         p.expect("by");do{auto i=s.index(p.reference());require(std::find(groups.begin(),groups.end(),i)==groups.end(),"duplicate GROUP BY column");groups.push_back(i);}while(p.take(","));
@@ -577,11 +596,31 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
     std::map<Value,Row> rows;
     std::vector<Result> result;
     std::size_t matched=0;
+    std::map<Row,std::vector<Acc>> states;
+    if(grouped&&groups.empty())states.emplace(Row{},std::vector<Acc>(proj.size()));
+    auto accumulate=[&](const Row& row){
+        ++matched;
+        Row g;for(auto i:groups)g.push_back(row[i]);
+        auto [it,inserted]=states.try_emplace(std::move(g),proj.size());(void)inserted;
+        for(std::size_t i=0;i<proj.size();++i)it->second[i].add(proj[i],row);
+    };
     if(index_order){
         auto cap=limit>std::numeric_limits<std::size_t>::max()-offset?std::numeric_limits<std::size_t>::max():limit+offset;
         if(!limit)cap=0;
         auto ordered=ordered_rows(tx,t,s,filters,chosen,reverse,cap,&stats);matched=ordered.size();
         for(const auto& [pk,row]:ordered){(void)pk;Result r;for(const auto& x:proj)r.push_back({row[x.col],0,0});result.push_back(std::move(r));}
+    }else if(grouped){
+        if(join){
+            visit_join_rows(tx,*join,filters,js,[&](Value,const Row& row){accumulate(row);});
+            stats.visited=js.left_rows+js.right_rows;stats.index_entries=js.index_entries;
+        }else if(chosen.access==Access::full){
+            tx.visit_prefix(prefix(t),[&](const std::string& k,const Blob& b){
+                ++stats.visited;auto row=stored_row(s,t,k,b);if(matches(row,filters))accumulate(row);
+            });
+        }else{
+            rows=select_rows(tx,t,s,filters,chosen,&stats);
+            for(const auto& [pk,row]:rows){(void)pk;accumulate(row);}
+        }
     }else{
         if(join){rows=join_rows(tx,*join,filters,js);stats.visited=js.left_rows+js.right_rows;stats.index_entries=js.index_entries;}
         else rows=select_rows(tx,t,s,filters,chosen,&stats);
@@ -591,13 +630,6 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
     else if(!grouped){
         for(const auto& [pk,row]:rows){(void)pk;Result r;for(const auto& x:proj)r.push_back({row[x.col],0,0});result.push_back(std::move(r));}
     }else{
-        std::map<Row,std::vector<Acc>> states;
-        if(groups.empty())states.emplace(Row{},std::vector<Acc>(proj.size()));
-        for(const auto& [pk,row]:rows){
-            (void)pk;Row g;for(auto i:groups)g.push_back(row[i]);
-            auto [it,inserted]=states.try_emplace(std::move(g),proj.size());(void)inserted;
-            for(std::size_t i=0;i<proj.size();++i)it->second[i].add(proj[i],row);
-        }
         for(const auto& [g,accs]:states){
             Result r;
             for(std::size_t i=0;i<proj.size();++i){
