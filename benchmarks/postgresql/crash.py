@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Isolated process-crash comparison. Never attaches to an existing PG instance."""
-import argparse,csv,json,os,pathlib,platform,random,shutil,signal,statistics,subprocess,tempfile,time
+import argparse,csv,json,os,pathlib,platform,random,signal,statistics,subprocess,tempfile,time
 from run import Client,percentile
 P=pathlib.Path
 def require(ok,msg):
@@ -8,6 +8,20 @@ def require(ok,msg):
 def now():return time.monotonic_ns()
 def command(argv,**kw):
     return subprocess.run(argv,check=True,timeout=60,**kw)
+def proc_table():
+    out={}
+    for stat in P("/proc").glob("[0-9]*/stat"):
+        try:
+            fields=stat.read_text().rsplit(")",1)[1].split()
+            out[int(stat.parent.name)]=(fields[0],int(fields[1]))
+        except (OSError,ValueError,IndexError):pass
+    return out
+def descendants(root,table):
+    found={root}
+    while True:
+        extra={pid for pid,(_,parent) in table.items() if parent in found}-found
+        if not extra:return found
+        found.update(extra)
 def file_bytes(path):
     return sum(p.stat().st_size for p in path.iterdir() if p.is_file())
 class Postgres:
@@ -29,20 +43,50 @@ class Postgres:
         raise RuntimeError("postgres startup timeout")
     def crash(self):
         require(self.proc is not None and self.proc.poll() is None,"server missing")
-        group=self.proc.pid
-        os.killpg(group,signal.SIGKILL);self.proc.wait(timeout=10);self.proc=None
-        # Wait until no live member remains. Zombies may await reaping by PID 1.
-        deadline=time.monotonic()+10
-        while time.monotonic()<deadline:
-            live=False
-            for stat in P("/proc").glob("[0-9]*/stat"):
-                try:
-                    fields=stat.read_text().rsplit(")",1)[1].split()
-                    if int(fields[2])==group and fields[0]!="Z":live=True;break
-                except (OSError,ValueError,IndexError):pass
-            if not live:return
-            time.sleep(.005)
-        raise RuntimeError("live process group after SIGKILL")
+        root=self.proc.pid
+        # PostgreSQL children may create separate process groups. Freeze the
+        # dedicated postmaster so it cannot start replacement backends, then
+        # freeze and kill its complete descendant tree. pidfds avoid PID reuse.
+        fds={}
+        try:
+            fds[root]=os.pidfd_open(root)
+            signal.pidfd_send_signal(fds[root],signal.SIGSTOP)
+            deadline=time.monotonic()+10
+            while time.monotonic()<deadline:
+                table=proc_table()
+                require(root in table and table[root][0]!="Z","postmaster died before crash")
+                if table[root][0]=="T":break
+                time.sleep(.001)
+            else:raise RuntimeError("postmaster did not stop")
+            while True:
+                table=proc_table()
+                new=descendants(root,table)-fds.keys()
+                if not new:break
+                for pid in new:
+                    try:
+                        fd=os.pidfd_open(pid);fds[pid]=fd
+                        signal.pidfd_send_signal(fd,signal.SIGSTOP)
+                    except ProcessLookupError:pass
+                if time.monotonic()>deadline:raise RuntimeError("process tree freeze timeout")
+                time.sleep(.001)
+            for pid,fd in fds.items():
+                if pid!=root:
+                    try:signal.pidfd_send_signal(fd,signal.SIGKILL)
+                    except ProcessLookupError:pass
+            signal.pidfd_send_signal(fds[root],signal.SIGKILL)
+            self.proc.wait(timeout=10);self.proc=None
+            deadline=time.monotonic()+10
+            while time.monotonic()<deadline:
+                table=proc_table()
+                if not any(pid in table and table[pid][0]!="Z" for pid in fds):return
+                time.sleep(.005)
+            raise RuntimeError("live process after SIGKILL")
+        finally:
+            # Even a failed freeze must not leave the disposable instance stopped.
+            for fd in fds.values():
+                try:signal.pidfd_send_signal(fd,signal.SIGKILL)
+                except ProcessLookupError:pass
+                os.close(fd)
     def close(self):
         try:
             if self.proc is not None:
