@@ -272,7 +272,20 @@ struct Engine::Impl{
                 fault("before-wal");
                 if(const char* s=std::getenv("RDB_FAULT");s&&std::string(s)=="partial-wal"){write_all(file->fd,bytes.data(),17);fault("partial-wal");}
                 write_all(file->fd,bytes.data(),bytes.size());fault("wal-written");sync(file->fd);wal_bytes.fetch_add(bytes.size(),std::memory_order_relaxed);wal_syncs.fetch_add(1,std::memory_order_relaxed);fault("wal-synced");
-                {std::unique_lock l(state);for(auto* r:accepted)for(const auto& [k,v]:r->writes){auto& s=shard(k);std::unique_lock guard(s.mutex,std::defer_lock);if(shards.size()>1)guard.lock();install(s,k,r->lsn,v);}published=next;live=next_live;}
+                {
+                    std::unique_lock l(state,std::defer_lock);
+                    const bool split=opts.short_publish&&shards.size()>1;
+                    if(!split)l.lock();
+                    // Versions have future LSNs and cannot be observed by
+                    // any registered snapshot until the publication below.
+                    for(auto* r:accepted)for(const auto& [k,v]:r->writes){
+                        auto& s=shard(k);std::unique_lock guard(s.mutex,std::defer_lock);
+                        if(shards.size()>1)guard.lock();
+                        install(s,k,r->lsn,v);
+                    }
+                    if(split)l.lock();
+                    published=next;live=next_live;
+                }
                 fault("published");
             }
             {std::lock_guard l(qm);for(auto* r:batch)r->done=true;}ack.notify_all();
