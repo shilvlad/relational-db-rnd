@@ -5,12 +5,13 @@
 #include <string>
 int main(int argc,char** argv){
     try{
-        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap]\n";return 2;}
+        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap|paged] [--range-page N]\n";return 2;}
         rdb::Options opts;
         for(int i=2;i<argc;i+=2){
             std::string key=argv[i],n=argv[i+1];
             if(key=="--range-merge"){
                 if(n=="heap")opts.range_merge=rdb::RangeMerge::heap;
+                else if(n=="paged")opts.range_merge=rdb::RangeMerge::paged;
                 else if(n=="bounded")opts.range_merge=rdb::RangeMerge::bounded;
                 else throw std::runtime_error("invalid range merge");
                 continue;
@@ -20,6 +21,7 @@ int main(int argc,char** argv){
             if(ec!=std::errc{}||end!=n.data()+n.size())throw std::runtime_error("invalid option value");
             if(key=="--checkpoint-every")opts.checkpoint_every=value;
             else if(key=="--shards")opts.shards=value;
+            else if(key=="--range-page")opts.range_page=value;
             else throw std::runtime_error("invalid option");
         }
         rdb::Engine engine(argv[1],opts);rdb::Session session(engine);
