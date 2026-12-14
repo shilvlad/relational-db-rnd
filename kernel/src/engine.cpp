@@ -302,10 +302,16 @@ struct Engine::Impl{
                     if(!split)l.lock();
                     // Versions have future LSNs and cannot be observed by
                     // any registered snapshot until the publication below.
+                    bool first_install=true;
                     for(auto* r:accepted)for(const auto& [k,v]:r->writes){
-                        auto& s=shard(k);std::unique_lock guard(s.mutex,std::defer_lock);
-                        if(shards.size()>1)guard.lock();
-                        install(s,k,r->lsn,v);
+                        {
+                            auto& s=shard(k);std::unique_lock guard(s.mutex,std::defer_lock);
+                            if(shards.size()>1)guard.lock();
+                            install(s,k,r->lsn,v);
+                        }
+                        // Deterministic crash after installing just one key,
+                        // while the durable batch LSN remains unpublished.
+                        if(first_install){first_install=false;fault("install-partial");}
                     }
                     if(split)l.lock();
                     published=next;live=next_live;
