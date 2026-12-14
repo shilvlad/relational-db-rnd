@@ -359,6 +359,35 @@ std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const s
     ensure();std::vector<std::pair<std::string,Blob>> out;
     if(lower>=upper||!limit)return out;
     auto [shard_first,shard_last]=p->shard_span(lower,upper);
+    if(p->shards.size()>1&&p->opts.range_merge==RangeMerge::concat&&!p->opts.split_keys.empty()){
+        // Range partitions already define a total order. Merge one shard
+        // and its private overlay at a time; stop before touching later shards.
+        auto visit=[&](Sz index){
+            const auto& splits=p->opts.split_keys;
+            const auto& lo=index?std::max(lower,splits[index-1]):lower;
+            const auto& hi=index<splits.size()?std::min(upper,splits[index]):upper;
+            auto& s=*p->shards[index];std::shared_lock latch(s.mutex);
+            auto a=s.rows.lower_bound(lo),ae=s.rows.lower_bound(hi);
+            auto b=writes.lower_bound(lo),be=writes.lower_bound(hi);
+            auto merge=[&](auto i,auto end,auto j,auto last,auto less){
+                while(out.size()<limit&&(i!=end||j!=last)){
+                    if(j==last||(i!=end&&less(i->first,j->first))){
+                        if(auto* v=i->second.visible(timestamp))out.emplace_back(i->first,*v);
+                        ++i;
+                    }else{
+                        if(i!=end&&i->first==j->first)++i;
+                        if(j->second)out.emplace_back(j->first,*j->second);
+                        ++j;
+                    }
+                }
+            };
+            if(reverse)merge(std::make_reverse_iterator(ae),std::make_reverse_iterator(a),std::make_reverse_iterator(be),std::make_reverse_iterator(b),std::greater<std::string>{});
+            else merge(a,ae,b,be,std::less<std::string>{});
+        };
+        if(reverse){for(Sz i=shard_last;i>shard_first&&out.size()<limit;--i)visit(i-1);}
+        else{for(Sz i=shard_first;i<shard_last&&out.size()<limit;++i)visit(i);}
+        return out;
+    }
     if(p->shards.size()>1&&p->opts.range_merge==RangeMerge::paged){
         // A pinned transaction snapshot makes repeated seeks safe, even
         // across writer publication and GC. No iterators escape the latch.
@@ -410,7 +439,7 @@ std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const s
         if(reverse)merge(std::make_reverse_iterator(e),std::make_reverse_iterator(b));else merge(b,e);
         return out;
     }
-    if(p->shards.size()>1&&p->opts.range_merge==RangeMerge::heap){
+    if(p->shards.size()>1&&(p->opts.range_merge==RangeMerge::heap||p->opts.range_merge==RangeMerge::concat)){
         // Keep iterators and version references valid for this statement.
         // Lock shards in ascending order, never acquire state here.
         // The single writer holds at most one shard latch at a time.
