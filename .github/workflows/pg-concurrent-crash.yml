@@ -5,6 +5,7 @@ on:
       - 'benchmarks/postgresql/concurrent_crash.py'
       - 'benchmarks/postgresql/crash_server.cpp'
       - 'benchmarks/postgresql/crash.py'
+      - 'benchmarks/postgresql/dedicated.sh'
       - '.github/workflows/pg-concurrent-crash.yml'
       - 'kernel/**'
   workflow_dispatch:
@@ -25,3 +26,20 @@ jobs:
         with:
           name: pg-concurrent-crash
           path: results/pg-concurrent-crash/
+  dedicated-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y postgresql-16 postgresql-client-16 libpq-dev
+      - name: Smoke all five benchmark phases
+        run: |
+          export BENCH_CPUS=$(python3 -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
+          export BENCH_DATA=/tmp
+          export BENCH_OUT="$RUNNER_TEMP/rdb-suite-smoke"
+          BENCH_PROFILE=smoke bash benchmarks/postgresql/dedicated.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dedicated-suite-smoke
+          path: ${{ runner.temp }}/rdb-suite-smoke/
