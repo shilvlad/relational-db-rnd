@@ -97,14 +97,16 @@ struct Version{U ts;Opt value;};
 // Whole-blob versions are the typed-row reference layout.
 struct Cell{
     std::deque<Version> versions;
+    bool gc_queued=false;
+    bool live()const{return !versions.empty()&&versions.back().value.has_value();}
     U latest()const{return versions.empty()?0:versions.back().ts;}
     Opt current()const{return versions.empty()?Opt{}:versions.back().value;}
     const Blob* visible(U ts)const{auto i=std::upper_bound(versions.begin(),versions.end(),ts,[](U t,const Version& v){return t<v.ts;});if(i==versions.begin())return nullptr;const auto& v=std::prev(i)->value;return v?&*v:nullptr;}
     Opt read(U ts)const{if(auto* v=visible(ts))return *v;return {};}
     void gc(U h){while(versions.size()>1&&versions[1].ts<=h)versions.pop_front();}
 };
-struct Shard{mutable std::shared_mutex mutex;std::map<std::string,Cell> rows;};
-struct Request{U snapshot;const BlobWrites& writes;const std::set<std::string>& guards;const std::set<std::string>& prefix_guards;bool done=false;U lsn=0;};
+struct Shard{mutable std::shared_mutex mutex;std::map<std::string,Cell> rows;std::deque<std::string> dirty;};
+struct Request{U snapshot;const BlobWrites& writes;const std::set<std::string>& guards;const std::set<std::string>& prefix_guards;bool done=false;U lsn=0;std::condition_variable ready{};};
 }
 struct Engine::Impl{
     std::filesystem::path dir,path,temp;
@@ -113,19 +115,47 @@ struct Engine::Impl{
     Options opts;
     mutable std::shared_mutex state;
     std::vector<std::unique_ptr<Shard>> shards;
-    Shard& shard(const std::string& k)const{return *shards[shards.size()==1?0:std::hash<std::string>{}(k)%shards.size()];}
+    Sz shard_id(const std::string& k)const{
+        if(!opts.split_keys.empty())return std::upper_bound(opts.split_keys.begin(),opts.split_keys.end(),k)-opts.split_keys.begin();
+        return shards.size()==1?0:std::hash<std::string>{}(k)%shards.size();
+    }
+    Shard& shard(const std::string& k)const{return *shards[shard_id(k)];}
+    std::pair<Sz,Sz> shard_span(const std::string& lower,const std::optional<std::string>& upper)const{
+        if(opts.split_keys.empty())return {0,shards.size()};
+        auto first=shard_id(lower);
+        Sz last=upper?static_cast<Sz>(std::lower_bound(opts.split_keys.begin(),opts.split_keys.end(),*upper)-opts.split_keys.begin())+1:shards.size();
+        return {first,last};
+    }
+    std::pair<Sz,Sz> prefix_span(const std::string& prefix)const{
+        std::string upper=prefix;
+        while(!upper.empty()&&static_cast<unsigned char>(upper.back())==255)upper.pop_back();
+        if(upper.empty())return shard_span(prefix,std::nullopt);
+        upper.back()=static_cast<char>(static_cast<unsigned char>(upper.back())+1);
+        return shard_span(prefix,upper);
+    }
     std::shared_mutex& read_mutex(const Shard& s)const{return shards.size()==1?state:s.mutex;}
+    std::mutex registry; // used only in split snapshot mode
     std::map<U,Sz> active;
     U published=0,base=0;
     Sz live=0;
     std::atomic<U> wal_bytes{0},wal_syncs{0},checkpoint_bytes{0},checkpoints{0};
+    std::atomic<U> gc_visits{0},gc_removed{0},gc_ns{0},gc_pending{0};
+    U sweep_visits=0,sweep_removed=0,sweep_pending=0; // single writer only
     std::mutex qm;
     std::condition_variable work,ack;
     std::deque<Request*> queue;
     bool stop=false;
     std::thread writer;
     Impl(const std::filesystem::path& d,Options o):dir(d),path(d/"data.rdb"),temp(d/"checkpoint.tmp"),lock(::open((d/"LOCK").c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0600)),opts(o){
-        check(opts.batch>=1&&opts.batch<=1024&&opts.wait_us<=1000000&&opts.shards>=1&&opts.shards<=64,"invalid options");
+        check(opts.batch>=1&&opts.batch<=1024&&opts.wait_us<=1000000&&opts.shards>=1&&opts.shards<=64&&opts.range_page>=1&&opts.range_page<=256,"invalid options");
+        check(!opts.gc_budget||opts.dirty_gc,"GC budget requires dirty GC");
+        if(!opts.split_keys.empty()){
+            check(opts.split_keys.size()+1==opts.shards,"split count must equal shards minus one");
+            for(Sz i=0;i<opts.split_keys.size();++i){
+                key_check(opts.split_keys[i]);
+                check(i==0||opts.split_keys[i-1]<opts.split_keys[i],"split keys must increase");
+            }
+        }
         for(Sz i=0;i<opts.shards;++i)shards.push_back(std::make_unique<Shard>());
         if(::flock(lock.fd,LOCK_EX|LOCK_NB))ioerr("database lock");
         if(std::filesystem::exists(path)){
@@ -153,24 +183,75 @@ struct Engine::Impl{
     }
     void checkpoint(){
         BlobWrites w;U ts;
-        {std::shared_lock l(state);ts=published;for(auto& s:shards)for(const auto& [k,c]:s->rows)if(auto v=c.current())w.emplace(k,v);}
+        {
+            // The coordinator is the only mutator; checkpoint capture
+            // and validation run on it, never concurrently with install/GC.
+            std::shared_lock l(state,std::defer_lock);if(!opts.short_writer)l.lock();
+            ts=published;
+            for(const auto& s:shards)for(const auto& [k,c]:s->rows)if(auto* v=c.visible(ts))w.emplace(k,*v);
+        }
         replace(ts,w,true);
+    }
+    void install(Shard& s,const std::string& k,U ts,const Opt& v){
+        auto& cell=s.rows[k];cell.versions.push_back({ts,v});
+        if(opts.dirty_gc&&!cell.gc_queued&&(cell.versions.size()>1||!cell.live())){
+            s.dirty.push_back(k);cell.gc_queued=true;
+        }
     }
     void sweep(Shard& s,U h){
         auto& rows=s.rows;
+        if(opts.dirty_gc){
+            // Process only keys with historical versions or a tombstone.
+            // Each key appears at most once; pinned survivors stay queued.
+            Sz count=opts.gc_budget?std::min(opts.gc_budget,s.dirty.size()):s.dirty.size();
+            sweep_visits+=count;
+            while(count--){
+                auto k=std::move(s.dirty.front());s.dirty.pop_front();
+                auto i=rows.find(k);check(i!=rows.end()&&i->second.gc_queued,"dirty GC invariant");
+                auto& c=i->second;auto before=c.versions.size();c.gc(h);sweep_removed+=before-c.versions.size();
+                if(!c.live()&&c.latest()<=h){sweep_removed+=c.versions.size();rows.erase(i);continue;}
+                if(c.versions.size()>1||!c.live())s.dirty.push_back(std::move(k));
+                else c.gc_queued=false;
+            }
+            sweep_pending+=s.dirty.size();return;
+        }
         for(auto i=rows.begin();i!=rows.end();){
-            i->second.gc(h);
-            if(!i->second.current()&&i->second.latest()<=h)i=rows.erase(i);else ++i;
+            ++sweep_visits;auto before=i->second.versions.size();i->second.gc(h);sweep_removed+=before-i->second.versions.size();
+            if(!i->second.live()&&i->second.latest()<=h){sweep_removed+=i->second.versions.size();i=rows.erase(i);}else {if(i->second.versions.size()>1||!i->second.live())++sweep_pending;++i;}
         }
     }
     void gc(){
-        if(shards.size()==1){std::unique_lock l(state);sweep(*shards[0],active.empty()?published:active.begin()->first);return;}
-        U h;{std::shared_lock l(state);h=active.empty()?published:active.begin()->first;}
-        for(auto& s:shards){std::unique_lock l(s->mutex);sweep(*s,h);}
+        auto begin=std::chrono::steady_clock::now();sweep_visits=sweep_removed=sweep_pending=0;
+        if(shards.size()==1){std::unique_lock l(state);sweep(*shards[0],horizon());}
+        else{
+            U h;{std::shared_lock l(state);h=horizon();}
+            for(auto& s:shards){std::unique_lock l(s->mutex);sweep(*s,h);}
+        }
+        gc_visits.fetch_add(sweep_visits,std::memory_order_relaxed);
+        gc_removed.fetch_add(sweep_removed,std::memory_order_relaxed);
+        gc_pending.store(sweep_pending,std::memory_order_relaxed);
+        gc_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count(),std::memory_order_relaxed);
     }
-    void release(U ts){std::unique_lock l(state);auto i=active.find(ts);check(i!=active.end(),"snapshot release");if(!--i->second)active.erase(i);}
+    // Caller holds state in shared/exclusive mode (exclusive in baseline
+    // for mutations). Split mode always acquires registry after state.
+    U horizon(){
+        std::unique_lock g(registry,std::defer_lock);if(opts.split_snapshots)g.lock();
+        return active.empty()?published:active.begin()->first;
+    }
+    U register_snapshot(){
+        if(opts.split_snapshots){
+            std::shared_lock l(state);std::lock_guard g(registry);
+            ++active[published];return published;
+        }
+        std::unique_lock l(state);++active[published];return published;
+    }
+    void release(U ts){
+        auto remove=[&](){auto i=active.find(ts);check(i!=active.end(),"snapshot release");if(!--i->second)active.erase(i);};
+        if(opts.split_snapshots){std::lock_guard g(registry);remove();}
+        else{std::unique_lock l(state);remove();}
+    }
     U submit(U ts,const BlobWrites& w,const std::set<std::string>& guards,const std::set<std::string>& prefixes){
-        Request r{ts,w,guards,prefixes};std::unique_lock l(qm);check(!stop,"closed");queue.push_back(&r);work.notify_one();ack.wait(l,[&]{return r.done;});return r.lsn;
+        Request r{ts,w,guards,prefixes};std::unique_lock l(qm);check(!stop,"closed");queue.push_back(&r);work.notify_one();if(opts.targeted_ack)r.ready.wait(l,[&]{return r.done;});else ack.wait(l,[&]{return r.done;});return r.lsn;
     }
     void loop(){
         std::vector<Request*> batch,accepted;std::vector<uint8_t> bytes;
@@ -180,7 +261,7 @@ struct Engine::Impl{
              batch.clear();while(!queue.empty()&&batch.size()<opts.batch){batch.push_back(queue.front());queue.pop_front();}}
             accepted.clear();bytes.clear();U next;Sz next_live;std::unordered_set<std::string> touched;
             {
-                std::shared_lock l(state);next=published;next_live=live;
+                std::shared_lock l(state,std::defer_lock);if(!opts.short_writer)l.lock();next=published;next_live=live;
                 for(auto* r:batch){
                     bool conflict=false;auto proposed=static_cast<int64_t>(next_live);
                     auto changed=[&](const std::string& k){
@@ -189,8 +270,9 @@ struct Engine::Impl{
                     };
                     for(const auto& k:r->guards)if(changed(k)){conflict=true;break;}
                     if(!conflict)for(const auto& prefix:r->prefix_guards){
-                        for(auto& s:shards){
-                            auto& rows=s->rows;
+                        auto [first,last]=prefix_span(prefix);
+                        for(Sz index=first;index<last;++index){
+                            auto& rows=shards[index]->rows;
                             for(auto i=rows.lower_bound(prefix);i!=rows.end()&&i->first.starts_with(prefix);++i){if(i->second.latest()>r->snapshot){conflict=true;break;}}
                             if(conflict)break;
                         }
@@ -201,7 +283,7 @@ struct Engine::Impl{
                     for(const auto& [k,v]:r->writes){
                         auto& rows=shard(k).rows;auto i=rows.find(k);
                         if(touched.contains(k)||(i!=rows.end()&&i->second.latest()>r->snapshot)){conflict=true;break;}
-                        proposed+=int(v.has_value())-int(i!=rows.end()&&i->second.current().has_value());
+                        proposed+=int(v.has_value())-int(i!=rows.end()&&i->second.live());
                     }
                     if(conflict||proposed>int64_t(max_keys))continue;
                     check(proposed>=0&&next!=UINT64_MAX,"commit bounds");
@@ -214,10 +296,38 @@ struct Engine::Impl{
                 fault("before-wal");
                 if(const char* s=std::getenv("RDB_FAULT");s&&std::string(s)=="partial-wal"){write_all(file->fd,bytes.data(),17);fault("partial-wal");}
                 write_all(file->fd,bytes.data(),bytes.size());fault("wal-written");sync(file->fd);wal_bytes.fetch_add(bytes.size(),std::memory_order_relaxed);wal_syncs.fetch_add(1,std::memory_order_relaxed);fault("wal-synced");
-                {std::unique_lock l(state);for(auto* r:accepted)for(const auto& [k,v]:r->writes){auto& s=shard(k);std::unique_lock guard(s.mutex,std::defer_lock);if(shards.size()>1)guard.lock();s.rows[k].versions.push_back({r->lsn,v});}published=next;live=next_live;}
+                {
+                    std::unique_lock l(state,std::defer_lock);
+                    const bool split=opts.short_publish&&shards.size()>1;
+                    if(!split)l.lock();
+                    // Versions have future LSNs and cannot be observed by
+                    // any registered snapshot until the publication below.
+                    bool first_install=true;
+                    for(auto* r:accepted)for(const auto& [k,v]:r->writes){
+                        {
+                            auto& s=shard(k);std::unique_lock guard(s.mutex,std::defer_lock);
+                            if(shards.size()>1)guard.lock();
+                            install(s,k,r->lsn,v);
+                        }
+                        // Deterministic crash after installing just one key,
+                        // while the durable batch LSN remains unpublished.
+                        if(first_install){first_install=false;fault("install-partial");}
+                    }
+                    if(split)l.lock();
+                    published=next;live=next_live;
+                }
                 fault("published");
             }
-            {std::lock_guard l(qm);for(auto* r:batch)r->done=true;}ack.notify_all();
+            {
+                std::lock_guard l(qm);
+                for(auto* r:batch){
+                    r->done=true;
+                    // Notify before releasing qm; the request lives on
+                    // the submitting thread's stack and may die afterwards.
+                    if(opts.targeted_ack)r->ready.notify_one();
+                }
+            }
+            if(!opts.targeted_ack)ack.notify_all();
             if(opts.checkpoint_every&&published-base>=opts.checkpoint_every)checkpoint();
             gc();
         }
@@ -225,12 +335,13 @@ struct Engine::Impl{
 };
 Engine::Engine(const std::filesystem::path& d,Options o):p(std::make_shared<Impl>(d,o)){}
 Engine::~Engine()=default;
+Diagnostics Engine::diagnostics()const{return {p->gc_visits.load(),p->gc_removed.load(),p->gc_ns.load(),p->gc_pending.load()};}
 Metrics Engine::metrics()const{return {p->wal_bytes.load(),p->wal_syncs.load(),p->checkpoint_bytes.load(),p->checkpoints.load()};}
 Engine::Transaction::Transaction(std::shared_ptr<Impl> owner,Lsn ts):p(std::move(owner)),timestamp(ts){}
 Engine::Transaction::~Transaction(){if(open)close();}
 void Engine::Transaction::ensure()const{check(open,"transaction closed");}
 void Engine::Transaction::close(){open=false;writes.clear();p->release(timestamp);}
-Engine::Transaction Engine::begin(){std::unique_lock l(p->state);++p->active[p->published];return Transaction(p,p->published);}
+Engine::Transaction Engine::begin(){return Transaction(p,p->register_snapshot());}
 Lsn Engine::lsn()const{std::shared_lock l(p->state);return p->published;}
 Sz Engine::live_keys()const{std::shared_lock l(p->state);return p->live;}
 Opt Engine::Transaction::read_blob(const std::string& k)const{
@@ -239,24 +350,77 @@ Opt Engine::Transaction::read_blob(const std::string& k)const{
 }
 BlobWrites Engine::Transaction::scan_blob(const std::string& prefix)const{
     ensure();BlobWrites out;
-    for(auto& s:p->shards){std::shared_lock l(p->read_mutex(*s));for(auto i=s->rows.lower_bound(prefix);i!=s->rows.end()&&i->first.starts_with(prefix);++i)if(auto v=i->second.read(timestamp))out.emplace(i->first,v);}
+    auto [first,last]=p->prefix_span(prefix);
+    for(Sz index=first;index<last;++index){auto& s=p->shards[index];std::shared_lock l(p->read_mutex(*s));for(auto i=s->rows.lower_bound(prefix);i!=s->rows.end()&&i->first.starts_with(prefix);++i)if(auto v=i->second.read(timestamp))out.emplace(i->first,v);}
     for(auto i=writes.lower_bound(prefix);i!=writes.end()&&i->first.starts_with(prefix);++i){if(i->second)out[i->first]=i->second;else out.erase(i->first);}
     return out;
 }
 std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const std::string& lower,const std::string& upper,bool reverse,Sz limit)const{
     ensure();std::vector<std::pair<std::string,Blob>> out;
     if(lower>=upper||!limit)return out;
+    auto [shard_first,shard_last]=p->shard_span(lower,upper);
+    if(p->shards.size()>1&&p->opts.range_merge==RangeMerge::paged){
+        // A pinned transaction snapshot makes repeated seeks safe, even
+        // across writer publication and GC. No iterators escape the latch.
+        using Entry=std::pair<std::string,Blob>;
+        struct Cursor{std::vector<Entry> page;Sz pos=0;std::optional<std::string> last;bool exhausted=false;};
+        std::vector<Cursor> cursors(p->shards.size());
+        auto refill=[&](Sz id){
+            auto& c=cursors[id];c.page.clear();c.pos=0;
+            if(c.exhausted)return;
+            auto& shard=*p->shards[id];
+            std::shared_lock latch(shard.mutex);
+            const auto& rows=shard.rows;
+            Sz count=std::min(p->opts.range_page,limit-out.size());
+            auto collect=[&](auto i,auto end){
+                for(;i!=end&&c.page.size()<count;++i){
+                    if(writes.contains(i->first))continue;
+                    if(auto* v=i->second.visible(timestamp))c.page.emplace_back(i->first,*v);
+                }
+                c.exhausted=i==end;
+            };
+            if(reverse){
+                auto first=c.last?rows.lower_bound(*c.last):rows.lower_bound(upper);
+                collect(std::make_reverse_iterator(first),std::make_reverse_iterator(rows.lower_bound(lower)));
+            }else{
+                auto first=c.last?rows.upper_bound(*c.last):rows.lower_bound(lower);
+                collect(first,rows.lower_bound(upper));
+            }
+            if(!c.page.empty())c.last=c.page.back().first;
+        };
+        auto less=[&](const std::string& a,const std::string& b){return reverse?a>b:a<b;};
+        auto cmp=[&](Sz a,Sz b){return less(cursors[b].page[cursors[b].pos].first,cursors[a].page[cursors[a].pos].first);};
+        std::priority_queue<Sz,std::vector<Sz>,decltype(cmp)> heap(cmp);
+        for(Sz i=shard_first;i<shard_last;++i){refill(i);if(!cursors[i].page.empty())heap.push(i);}
+        auto merge=[&](auto w,auto end){
+            auto skip=[&](){while(w!=end&&!w->second)++w;};skip();
+            while(out.size()<limit&&(!heap.empty()||w!=end)){
+                if(w!=end&&(heap.empty()||less(w->first,cursors[heap.top()].page[cursors[heap.top()].pos].first))){
+                    out.emplace_back(w->first,*w->second);++w;skip();
+                }else{
+                    auto i=heap.top();heap.pop();auto& c=cursors[i];
+                    out.push_back(std::move(c.page[c.pos++]));
+                    if(out.size()==limit)break;
+                    if(c.pos==c.page.size())refill(i);
+                    if(c.pos<c.page.size())heap.push(i);
+                }
+            }
+        };
+        auto b=writes.lower_bound(lower),e=writes.lower_bound(upper);
+        if(reverse)merge(std::make_reverse_iterator(e),std::make_reverse_iterator(b));else merge(b,e);
+        return out;
+    }
     if(p->shards.size()>1&&p->opts.range_merge==RangeMerge::heap){
         // Keep iterators and version references valid for this statement.
         // Lock shards in ascending order, never acquire state here.
         // The single writer holds at most one shard latch at a time.
         std::vector<std::shared_lock<std::shared_mutex>> held;
-        held.reserve(p->shards.size());
-        for(auto& shard:p->shards)held.emplace_back(shard->mutex);
+        held.reserve(shard_last-shard_first);
+        for(Sz i=shard_first;i<shard_last;++i)held.emplace_back(p->shards[i]->mutex);
         auto merge=[&](auto begin,auto end,auto private_begin,auto private_end,auto less){
             using Iterator=decltype(begin(*p->shards[0]));
             struct Cursor{Iterator it,last;const Blob* value=nullptr;};
-            std::vector<Cursor> cursors;cursors.reserve(p->shards.size());
+            std::vector<Cursor> cursors;cursors.reserve(shard_last-shard_first);
             auto advance=[&](Cursor& c){
                 c.value=nullptr;
                 for(;c.it!=c.last;++c.it){
@@ -266,7 +430,8 @@ std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const s
             };
             auto cmp=[&](Sz a,Sz b){return less(cursors[b].it->first,cursors[a].it->first);};
             std::priority_queue<Sz,std::vector<Sz>,decltype(cmp)> heap(cmp);
-            for(auto& shard:p->shards){
+            for(Sz i=shard_first;i<shard_last;++i){
+                auto& shard=p->shards[i];
                 cursors.push_back({begin(*shard),end(*shard)});
                 advance(cursors.back());
                 if(cursors.back().value)heap.push(cursors.size()-1);
@@ -303,7 +468,8 @@ std::vector<std::pair<std::string,Blob>> Engine::Transaction::range_blob(const s
             if(best.size()>limit)best.erase(reverse?best.begin():std::prev(best.end()));
         };
         for(auto i=writes.lower_bound(lower);i!=writes.end()&&i->first<upper;++i)if(i->second)add(i->first,*i->second);
-        for(auto& s:p->shards){
+        for(Sz index=shard_first;index<shard_last;++index){
+            auto& s=p->shards[index];
             std::shared_lock l(s->mutex);
             auto first=s->rows.lower_bound(lower),last=s->rows.lower_bound(upper);
             auto collect=[&](auto i,auto end){

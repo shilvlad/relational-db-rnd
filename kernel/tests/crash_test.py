@@ -4,6 +4,7 @@ import os,pathlib,selectors,struct,subprocess,tempfile,time
 P=pathlib.Path
 SHARDS='1'
 MERGE='bounded'
+EXTRA=[]
 def crc(data):
     c=0xffffffff
     for b in data:
@@ -36,10 +37,10 @@ def decode(path):
     assert lsn is not None
     return lsn,values,len(data)-off
 def run(binary,d,sql,cp=1):
-    return subprocess.run([str(binary),str(d),"--checkpoint-every",str(cp),"--shards",SHARDS,"--range-merge",MERGE],input=sql,text=True,capture_output=True,timeout=20)
+    return subprocess.run([str(binary),str(d),"--checkpoint-every",str(cp),"--shards",SHARDS,"--range-merge",MERGE]+EXTRA,input=sql,text=True,capture_output=True,timeout=20)
 def kill(binary,d,stage):
     env=os.environ.copy();env["RDB_FAULT"]=stage
-    p=subprocess.Popen([str(binary),str(d),"--checkpoint-every","1","--shards",SHARDS,"--range-merge",MERGE],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
+    p=subprocess.Popen([str(binary),str(d),"--checkpoint-every","1","--shards",SHARDS,"--range-merge",MERGE]+EXTRA,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
     p.stdin.write(b"BEGIN;\nDELETE FROM t WHERE id = 1;\nINSERT INTO t VALUES (2, 20, '', false);\nINSERT INTO t VALUES (3, -30, NULL, NULL);\nCOMMIT;\n");p.stdin.flush()
     sel=selectors.DefaultSelector();sel.register(p.stdout,selectors.EVENT_READ)
     data=b"";end=time.monotonic()+15
@@ -71,7 +72,7 @@ def main(binary):
     new={b"c:t":schema,b"r:t:2":row(2,20,b"",False),b"r:t:3":row(3,-30,None,None)}
     with tempfile.TemporaryDirectory() as td:
         root=P(td)
-        stages=("before-wal","partial-wal","wal-written","wal-synced","published","checkpoint-written","checkpoint-synced","checkpoint-renamed","checkpoint-dir-synced")
+        stages=("before-wal","partial-wal","wal-written","wal-synced","install-partial","published","checkpoint-written","checkpoint-synced","checkpoint-renamed","checkpoint-dir-synced")
         for stage in stages:
             d=root/stage;d.mkdir()
             p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT, note TEXT, enabled BOOLEAN);\nINSERT INTO t VALUES (1, 10, 'old', true);\n")
@@ -111,7 +112,7 @@ def main(binary):
             final_lsn,final,tail=decode(d/"data.rdb")
             assert final_lsn==lsn+1 and tail==0
             assert {k:v for k,v in final.items() if k.startswith(b"y:")}==expected|{index_key(40,4):b""}
-        print("PASS indexed SQL: 9 additional SIGKILL boundaries and independent index/row replay")
+        print(f"PASS indexed SQL: {len(stages)} additional SIGKILL boundaries and independent index/row replay")
         d=root/"corrupt";d.mkdir()
         p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT, note TEXT, enabled BOOLEAN);\nINSERT INTO t VALUES (1, 10, 'old', true);\n",0)
         assert p.returncode==0
@@ -136,4 +137,8 @@ if __name__=="__main__":
     import sys
     if len(sys.argv)>2:SHARDS=sys.argv[2]
     if len(sys.argv)>3:MERGE=sys.argv[3]
+    if len(sys.argv)>4:
+        EXTRA=["--range-page","3","--gc","dirty","--gc-budget","2","--short-publish","1","--split-snapshots","1","--short-writer","1","--targeted-ack","1"]
+        if sys.argv[4]=="partitioned":
+            for k in (b"c:",b"r:",b"y:"):EXTRA+=["--split-key-hex",k.hex()]
     main(sys.argv[1])

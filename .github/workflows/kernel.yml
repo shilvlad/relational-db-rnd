@@ -24,6 +24,8 @@ jobs:
       - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli
       - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli 8
       - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli 8 heap
+      - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli 8 paged optimized
+      - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli 4 paged partitioned
   tsan:
     runs-on: ubuntu-latest
     timeout-minutes: 10

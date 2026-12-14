@@ -25,3 +25,32 @@ python3 benchmarks/shards/range.py --binary build/kernel/rdb-shard-bench --shard
 ```
 
 All read transactions perform the existing pair point reads plus wide interval range, alternating direction. Up to 1024 candidate rows, LIMIT 2/16/128, same write/point trace and durability. 144 matched runs, verify exact range key order, pair equality and final/reopened state. Report median successful wall TPS and all-operation p99 across 3 short trials. Native API only; no physical-core reservation or production SLO claim. Prior shard comparison invocation remains compatible.
+
+
+## Ten kernel iterations — controlled ablation
+
+The candidate options are independent and opt-in. Defaults remain one shard, bounded merge, full GC and original synchronization. Existing WAL v5 format and SI semantics are unchanged.
+
+1. Paged K-way merge: buffer at most range_page visible rows per shard, release its shared latch after refill; resume strictly after/before the last copied key. Snapshot registration pins history. No iterator escapes the latch. The number of invisible/overridden rows examined per refill is not bounded.
+2. Bytewise range partitioning: supply shards-1 strictly increasing nonempty split keys (max 128 bytes), hex encoded on CLI. Equal keys belong to the higher partition. Routing is runtime-only; restart can change layout. Manual boundaries can create skew, and SQL internal keys are not a table-aware partition scheme.
+3. Partition pruning: half-open range/prefix scans and prefix guards visit only intersecting partitions. Prefix successor is unsigned bytewise (including trailing FF and unbounded cases).
+4. Dirty GC: queue a key once when it has historical versions or a tombstone. Retain the oldest version needed by the registered horizon and every later version; requeue pinned survivors.
+5. Bounded GC: rotate at most gc_budget queued keys per shard per write batch. Zero means unlimited. Budget counts keys, not versions/time. GC runs after batches, so idle periods or a held old snapshot can leave backlog. No hard memory bound. .diagnostics exposes cumulative visits, removed versions, sweep ns, and pending keys at last sweep.
+6. Short publication: for multiple shards install all future-LSN versions under their local latches outside state; publish once under state after the durable WAL sync. Snapshot acquisition cannot see a partly published batch. Single shard retains the original latch.
+7. Separate snapshot registry: register under shared state then registry, release under registry alone; GC samples horizon under state then registry. State-to-registry order never reversed.
+8. Short writer: validation and checkpoint capture run without the global state latch; safe only while the single coordinator remains the sole storage mutator. These phases do not overlap installation or GC. Not suitable unchanged for multi-writer architecture.
+9. Targeted ACK: per-request CV notifies under queue mutex before a submitting thread can destroy its request. ACK still follows fsync and publication.
+10. Integration and ablation: seven CTest configurations, binary boundary/prefix and old-snapshot GC oracle, existing crash suite repeated with optimized hash and range layouts, randomized 12-profile native comparison. No automatic promotion of a faster candidate.
+
+```bash
+cmake -S kernel -B build/kernel -DCMAKE_BUILD_TYPE=Release
+cmake --build build/kernel -j
+ctest --test-dir build/kernel --output-on-failure
+python3 benchmarks/shards/ablation.py --binary build/kernel/rdb-shard-bench --out results/kernel-ablation
+# Example experimental hash layout (existing DB directory):
+./build/kernel/rdb-cli /tmp/rdb-demo --shards 8 --range-merge paged --range-page 16 --gc dirty --gc-budget 8 --short-publish 1 --split-snapshots 1 --short-writer 1 --targeted-ack 1
+# Manual 2-way partition at binary key r:
+./build/kernel/rdb-cli /tmp/rdb-demo --shards 2 --split-key-hex 723a
+```
+
+Ablation: bounded/base, heap/base, paged/base; heap plus partition, dirty, budget, publish, snapshots, writer or ack; paged plus all with hash or manual uniform benchmark partitioning. Eight shards, 8192 rows, 1/8 clients, 0/20% writes, LIMIT 16/128, span up to 1024 rows, two randomized trials = 192 runs. Identical native workload trace per matched case, independent snapshot and restart checks. Report successful TPS, all/read/write p99 (zero if class absent), aborts, WAL and GC diagnostics. GC stats sampled across asynchronous post-ACK sweeps and may include setup tail or omit final sweep; compare as approximate counters, not precise time attribution. Short hosted-runner measurements are screening only. No CPU ownership/pinning, background checkpoint or cross-shard durable coordinator redesign in this batch.
