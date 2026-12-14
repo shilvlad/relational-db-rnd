@@ -11,6 +11,8 @@
 #include <unistd.h>
 namespace {
 using namespace rdb;
+std::size_t test_shards=1;
+Options config(Options o={}){o.shards=test_shards;return o;}
 void check(bool v,const char* msg){if(!v)throw std::runtime_error(msg);}
 template<class F>void fails(F f){bool failed=false;try{f();}catch(const std::runtime_error&){failed=true;}check(failed,"expected failure");}
 struct Temp{
@@ -21,7 +23,7 @@ struct Temp{
 void dynamic_keys(){
     Temp d;
     {
-        Engine e(d.path,{8,50,8});
+        Engine e(d.path,config({8,50,8}));
         auto old=e.begin();
         {auto t=e.begin();t.write("x",0);t.write("negative",-7);check(t.read("x")==0&&!old.read("x"),"own insertion");check(t.commit().ok,"insert");}
         auto inserted=e.begin();
@@ -37,14 +39,14 @@ void dynamic_keys(){
         check(e.live_keys()==3,"live keys");
     }
     {
-        Engine e(d.path);auto t=e.begin();check(t.read("x")==-99&&t.read("negative")==-7&&t.read("other")==79&&t.scan("").size()==3,"recovery");
+        Engine e(d.path,config());auto t=e.begin();check(t.read("x")==-99&&t.read("negative")==-7&&t.read("other")==79&&t.scan("").size()==3,"recovery");
         auto ts=e.lsn();t.write("z",9);check(t.commit().lsn==ts+1,"restart LSN");
     }
 }
 void sql(){
     Temp d;
     {
-        Engine e(d.path,{4,0,2});Session a(e),b(e);
+        Engine e(d.path,config({4,0,2}));Session a(e),b(e);
         check(a.execute("BEGIN;")=="BEGIN","begin");
         a.execute("CREATE TABLE accounts (id BIGINT PRIMARY KEY, value BIGINT);");
         a.execute("INSERT INTO accounts VALUES (-2, -9223372036854775808);");
@@ -65,13 +67,13 @@ void sql(){
         fails([&]{b.execute("DELETE FROM accounts WHERE id = 3; junk");});
         check(b.execute("DELETE FROM accounts WHERE id = 3;")=="DELETE 1","delete");
     }
-    {Engine e(d.path);Session s(e);check(s.execute("SELECT * FROM accounts;")=="id\tvalue\n-2\t-9223372036854775808\n(1 rows)","SQL replay");
+    {Engine e(d.path,config());Session s(e);check(s.execute("SELECT * FROM accounts;")=="id\tvalue\n-2\t-9223372036854775808\n(1 rows)","SQL replay");
      check(s.execute("SELECT * FROM other;")=="id\tvalue\n3\t99\n(1 rows)","table namespaces");}
 }
 void typed(){
     Temp d;
     {
-        Engine e(d.path,{8,50,2});Session a(e),b(e);
+        Engine e(d.path,config({8,50,2}));Session a(e),b(e);
         a.execute("CREATE TABLE users (name TEXT NOT NULL, uid INTEGER PRIMARY KEY, enabled BOOLEAN, balance BIGINT, note TEXT);");
         a.execute("INSERT INTO users (uid, name, enabled, balance) VALUES (2147483647, 'O''Brien', true, 9223372036854775807);");
         check(a.execute("SELECT name, note, enabled FROM users WHERE uid = 2147483647;")=="name\tnote\tenabled\n'O''Brien'\tNULL\ttrue\n(1 rows)","typed projection");
@@ -103,7 +105,7 @@ void typed(){
         {auto t=e.begin();t.write_blob("binary",std::string("a\0b",3));check(t.read_blob("binary")==std::string("a\0b",3),"binary payload");check(t.commit().ok,"binary commit");}
     }
     {
-        Engine e(d.path);Session s(e);
+        Engine e(d.path,config());Session s(e);
         check(s.execute("SELECT name, note, enabled FROM users WHERE uid = 2147483647;")=="name\tnote\tenabled\n'O''Brien'\t'new'\tfalse\n(1 rows)","typed restart");
         check(s.execute("SELECT balance FROM users WHERE uid = -2147483648;")=="balance\n-9223372036854775808\n(1 rows)","signed restart");
         auto t=e.begin();check(t.read_blob("binary")==std::string("a\0b",3),"binary restart");
@@ -112,7 +114,7 @@ void typed(){
 void indexes(){
     Temp d;
     {
-        Engine e(d.path,{8,50,2});Session a(e),b(e);
+        Engine e(d.path,config({8,50,2}));Session a(e),b(e);
         a.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, score INTEGER, active BOOLEAN, note TEXT);");
         a.execute("INSERT INTO t VALUES (1, 7, true, 'a');");
         a.execute("INSERT INTO t VALUES (2, 7, false, 'b');");
@@ -164,7 +166,7 @@ void indexes(){
         check(a.execute("SELECT * FROM q WHERE v = 1;")=="id\tv\n(0 rows)","empty index");
     }
     {
-        Engine e(d.path);Session s(e);
+        Engine e(d.path,config());Session s(e);
         check(s.execute("SELECT id FROM t WHERE score = 7;")=="id\n2\n(1 rows)","recovered index");
         check(s.execute("SELECT id FROM t WHERE score = 9;")=="id\n1\n(1 rows)","recovered reinsert");
         check(s.execute("SELECT id FROM t WHERE active IS NULL;")=="id\n3\n(1 rows)","recovered null index");
@@ -175,7 +177,7 @@ void indexes(){
 void queries(){
     Temp d;
     {
-        Engine e(d.path,{8,50,8});Session a(e),b(e);
+        Engine e(d.path,config({8,50,8}));Session a(e),b(e);
         a.execute("CREATE TABLE sales (id BIGINT PRIMARY KEY, bucket INTEGER, amount BIGINT, note TEXT);");
         a.execute("BEGIN;");
         a.execute("INSERT INTO sales VALUES (1, 1, 10, 'a');");
@@ -225,12 +227,12 @@ void queries(){
         a.execute("INSERT INTO fraction VALUES (3, 0);");
         check(a.execute("SELECT AVG(n) FROM fraction;")=="avg\n-0.333333\n(1 rows)","negative rational display");
     }
-    {Engine e(d.path);Session s(e);check(s.execute("SELECT COUNT(*), SUM(amount) FROM sales WHERE bucket = 2;")=="count\tsum\n3\t110\n(1 rows)","aggregate restart");}
+    {Engine e(d.path,config());Session s(e);check(s.execute("SELECT COUNT(*), SUM(amount) FROM sales WHERE bucket = 2;")=="count\tsum\n3\t110\n(1 rows)","aggregate restart");}
 }
 void legacy_indexes(){
     Temp d;
     {
-        Engine e(d.path);auto t=e.begin();
+        Engine e(d.path,config());auto t=e.begin();
         Blob descriptor;
         for(unsigned char c:std::array<unsigned char,16>{2,2,2,'i','d',1,3,0,1,'v',1,0,3,'o','l','d'})descriptor+=static_cast<char>(c);
         auto row=[](Value id,Value v){Blob b(1,'\1');for(auto x:{id,v}){b+='\1';for(unsigned i=0;i<8;++i)b+=static_cast<char>(static_cast<std::uint64_t>(x)>>(8*i));}return b;};
@@ -238,7 +240,7 @@ void legacy_indexes(){
         t.write_blob("r:legacy:1",row(1,7));t.write_blob("x:old:i7:1",{});check(t.commit().ok,"legacy fixture");
     }
     {
-        Engine e(d.path);Session s(e);
+        Engine e(d.path,config());Session s(e);
         check(s.execute("SELECT id FROM legacy WHERE v = 7;")=="id\n1\n(1 rows)","legacy index read");
         s.execute("CREATE INDEX fresh ON legacy (v);");
         s.execute("UPDATE legacy SET v = -3 WHERE id = 1;");
@@ -249,7 +251,7 @@ void legacy_indexes(){
 void ordered_indexes(){
     Temp d;
     {
-        Engine e(d.path,{8,50,8});Session a(e),b(e);
+        Engine e(d.path,config({8,50,8}));Session a(e),b(e);
         a.execute("CREATE TABLE nums (id BIGINT PRIMARY KEY, bucket INTEGER, n BIGINT, flag BOOLEAN);");
         a.execute("BEGIN;");
         a.execute("INSERT INTO nums VALUES (-9223372036854775808, 1, -9223372036854775808, true);");
@@ -295,7 +297,7 @@ void ordered_indexes(){
         fails([&]{a.execute("CREATE INDEX bad ON nums (id);");});
     }
     {
-        Engine e(d.path);Session s(e);
+        Engine e(d.path,config());Session s(e);
         check(s.execute("SELECT id,n FROM nums WHERE bucket = 1 AND n = 25 ORDER BY id;")=="id\tn\n1\t25\n25\t25\n999\t25\n(3 rows)","ordered index restart");
         check(s.execute("SHOW INDEXES FROM nums;").find("bucket_n\tbucket,n")!=std::string::npos,"composite catalog");
     }
@@ -303,7 +305,7 @@ void ordered_indexes(){
 void joins(){
     Temp d;
     {
-        Engine e(d.path,{8,50,8});Session a(e),b(e);
+        Engine e(d.path,config({8,50,8}));Session a(e),b(e);
         a.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, region BIGINT, name TEXT);");
         a.execute("CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT, amount BIGINT);");
         a.execute("BEGIN;");
@@ -354,14 +356,33 @@ void joins(){
         check(a.execute("SELECT COUNT(*) FROM customers AS c LEFT JOIN empty AS e ON c.id = e.id;")=="count\n4\n(1 rows)","empty right");
     }
     {
-        Engine e(d.path);Session s(e);
+        Engine e(d.path,config());Session s(e);
         check(s.execute("SELECT COUNT(*) FROM orders AS o JOIN customers AS c ON o.customer = c.id;")=="count\n4\n(1 rows)","join restart");
     }
+}
+void shard_ranges(){
+    Temp d;
+    std::vector<std::string> keys;
+    for(int i=0;i<128;++i)keys.push_back("p:"+std::to_string(1000+i));
+    {
+        Engine e(d.path,config({8,0,8}));
+        {auto tx=e.begin();for(auto& k:keys)tx.write_blob(k,k);check(tx.commit().ok,"range fixture");}
+        auto old=e.begin();
+        auto writer=e.begin();writer.erase(keys[0]);writer.erase(keys[1]);writer.erase(keys.back());writer.write_blob("p:0999","new");writer.write_blob(keys[2],"changed");
+        auto a=writer.range_blob("p:","q:",false,3),b=writer.range_blob("p:","q:",true,3);
+        check(a==std::vector<std::pair<std::string,Blob>>{{"p:0999","new"},{keys[2],"changed"},{keys[3],keys[3]}},"range overlay asc");
+        check(b==std::vector<std::pair<std::string,Blob>>{{keys[126],keys[126]},{keys[125],keys[125]},{keys[124],keys[124]}},"range overlay desc");
+        check(writer.commit().ok,"range changes");
+        check(old.range_blob("p:","q:",false,1).front().first==keys.front()&&old.range_blob("p:","q:",true,1).front().first==keys.back(),"old cross-shard range");
+        old.watch_prefix("p:");old.write("guarded",1);check(!old.commit().ok,"prefix conflict across shards");
+    }
+    // Same WAL format: reopen with a different in-memory shard count.
+    {auto o=config();o.shards=test_shards==1?8:1;Engine e(d.path,o);auto t=e.begin();check(t.read_blob("p:0999")=="new"&&!t.read_blob(keys[0])&&t.read_blob(keys[2])=="changed"&&t.scan_blob("p:").size()==126,"repartition recovery");}
 }
 void concurrent(){
     Temp d;std::vector<std::vector<unsigned>> totals(4,std::vector<unsigned>(16));
     {
-        Engine e(d.path,{8,50,32});
+        Engine e(d.path,config({8,50,32}));
         std::barrier gate(5);
         std::atomic<unsigned> finished=0;
         std::vector<std::thread> writers;
@@ -379,7 +400,7 @@ void concurrent(){
         for(auto& t:writers)t.join();
         auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"committed deltas");}
     }
-    {Engine e(d.path);auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"concurrent replay");}}
+    {Engine e(d.path,config());auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"concurrent replay");}}
 }
 }
-int main(){try{dynamic_keys();sql();typed();indexes();queries();legacy_indexes();ordered_indexes();joins();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv){try{if(argc==2)test_shards=std::stoull(argv[1]);dynamic_keys();sql();typed();indexes();queries();legacy_indexes();ordered_indexes();joins();shard_ranges();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
