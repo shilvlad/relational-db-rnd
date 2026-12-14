@@ -5,7 +5,7 @@
 #include <string>
 int main(int argc,char** argv){
     try{
-        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap|paged] [--range-page N]\n";return 2;}
+        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap|paged] [--range-page N] [--split-key-hex HEX (repeat)]\n";return 2;}
         rdb::Options opts;
         for(int i=2;i<argc;i+=2){
             std::string key=argv[i],n=argv[i+1];
@@ -15,6 +15,16 @@ int main(int argc,char** argv){
                 else if(n=="bounded")opts.range_merge=rdb::RangeMerge::bounded;
                 else throw std::runtime_error("invalid range merge");
                 continue;
+            }
+            if(key=="--split-key-hex"){
+                if(n.empty()||n.size()%2||n.size()>256)throw std::runtime_error("invalid split hex length");
+                std::string bytes;
+                for(std::size_t j=0;j<n.size();j+=2){
+                    unsigned v=0;auto [end,ec]=std::from_chars(n.data()+j,n.data()+j+2,v,16);
+                    if(ec!=std::errc{}||end!=n.data()+j+2||v>255)throw std::runtime_error("invalid split hex");
+                    bytes.push_back(static_cast<char>(v));
+                }
+                opts.split_keys.push_back(std::move(bytes));continue;
             }
             std::size_t value=0;
             auto [end,ec]=std::from_chars(n.data(),n.data()+n.size(),value);
