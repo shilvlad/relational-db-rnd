@@ -100,8 +100,11 @@ def trial(a,kind,n,cp,stage,delay,root):
         verify(recovered,ack|{new},possible,forbidden)
         # The sequential oracle checks boundary IDs plus every pending ID.
         # Also compare all visible secondary index entries through an indexed range.
-        q="SELECT id FROM ledger WHERE txid >= 1 ORDER BY id;"
-        expected=recovered.run("SELECT id FROM ledger ORDER BY id;",True)
+        if pg:recovered.run("SET enable_seqscan=off;")
+        q="SELECT id, txid FROM ledger WHERE txid >= 1 ORDER BY txid, id;"
+        expected=recovered.run("SELECT id, txid FROM ledger ORDER BY id;",True)
+        plan=recovered.run("EXPLAIN "+q,True) if pg else None
+        if pg:require(any("ledger_tx" in line for line in plan),"PG did not use secondary index")
         require(recovered.run(q,True)==expected,"full index range oracle")
         recovered.close();recovered=None
         row={"engine":kind,"clients":n,"checkpoint":cp,"stage":stage,"delay_us":delay,"ack":len(ack),"unknown":len(possible),"unknown_recovered":uncertain,"open":len(forbidden),"recovered":total,"recovery_ns":recovery,"baseline_wall_ns":wall,"baseline_tps":len(ack)*1e9/wall,"baseline_p99_ns":percentile(lat,.99)}
