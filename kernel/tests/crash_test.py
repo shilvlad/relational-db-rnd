@@ -72,7 +72,7 @@ def main(binary):
     new={b"c:t":schema,b"r:t:2":row(2,20,b"",False),b"r:t:3":row(3,-30,None,None)}
     with tempfile.TemporaryDirectory() as td:
         root=P(td)
-        stages=("before-wal","partial-wal","wal-written","wal-synced","published","checkpoint-written","checkpoint-synced","checkpoint-renamed","checkpoint-dir-synced")
+        stages=("before-wal","partial-wal","wal-written","wal-synced","install-partial","published","checkpoint-written","checkpoint-synced","checkpoint-renamed","checkpoint-dir-synced")
         for stage in stages:
             d=root/stage;d.mkdir()
             p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT, note TEXT, enabled BOOLEAN);\nINSERT INTO t VALUES (1, 10, 'old', true);\n")
@@ -112,7 +112,7 @@ def main(binary):
             final_lsn,final,tail=decode(d/"data.rdb")
             assert final_lsn==lsn+1 and tail==0
             assert {k:v for k,v in final.items() if k.startswith(b"y:")}==expected|{index_key(40,4):b""}
-        print("PASS indexed SQL: 9 additional SIGKILL boundaries and independent index/row replay")
+        print(f"PASS indexed SQL: {len(stages)} additional SIGKILL boundaries and independent index/row replay")
         d=root/"corrupt";d.mkdir()
         p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT, note TEXT, enabled BOOLEAN);\nINSERT INTO t VALUES (1, 10, 'old', true);\n",0)
         assert p.returncode==0
