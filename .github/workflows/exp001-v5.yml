@@ -1,0 +1,33 @@
+name: EXP-001 multi-row execution
+on:
+  pull_request:
+    paths:
+      - 'experiments/exp001/v5/**'
+      - '.github/workflows/exp001-v5.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 experiments/exp001/v5/run.py --workers 1,2,4 --groups 4096 --width 2,8 --cross 0,25,100 --hot 0,50 --writes 20 --rates 100000,500000 --duration-ms 50 --trials 2 --out results/exp001-v5
+      - run: python3 experiments/exp001/v5/run.py --workers 1 --groups 4096 --width 4 --cross 0 --hot 0,50 --writes 100 --rates 100000 --duration-ms 50 --pin --trials 1 --out results/exp001-v5-pinned
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exp001-v5-pilot
+          path: |
+            results/exp001-v5/*.csv
+            results/exp001-v5/*.json
+            results/exp001-v5-pinned/*.csv
+            results/exp001-v5-pinned/*.json
+  race-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: python3 experiments/exp001/v5/run.py --workers 1,2 --groups 128 --width 2,8 --cross 0,25,100 --hot 0,50 --writes 50 --rates 100000 --duration-ms 10 --trials 1 --tsan --out results/exp001-v5-tsan
