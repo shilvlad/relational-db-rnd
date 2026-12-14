@@ -1,0 +1,33 @@
+name: EXP-001 router ablation
+on:
+  pull_request:
+    paths:
+      - 'experiments/exp001/v7/**'
+      - '.github/workflows/exp001-v7.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 experiments/exp001/v7/run.py --workers 2,4 --keys 4096 --width 8 --cross 0,25,100 --hot 0,90 --writes 50 --rates 100000,500000 --duration-ms 50 --trials 2 --out results/exp001-v7
+      - run: python3 experiments/exp001/v7/run.py --workers 4 --keys 4096 --width 8 --cross 25 --hot 0,100 --writes 100 --rates 500000 --duration-ms 100 --trials 2 --shift --out results/exp001-v7-shift
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exp001-v7
+          path: |
+            results/exp001-v7/*.csv
+            results/exp001-v7/*.json
+            results/exp001-v7-shift/*.csv
+            results/exp001-v7-shift/*.json
+  race-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: python3 experiments/exp001/v7/run.py --workers 1,2 --keys 128 --width 2,8 --cross 0,25 --hot 100 --writes 100 --rates 100000 --capacity 4 --duration-ms 10 --trials 1 --shift --tsan --out results/exp001-v7-tsan
