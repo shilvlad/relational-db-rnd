@@ -18,12 +18,13 @@ struct Op{size_t pair;bool write;};
 struct Sample{U elapsed;bool write,ok;};
 U p99(std::vector<U> v){if(v.empty())return 0;std::sort(v.begin(),v.end());return v[(v.size()*99+99)/100-1];}
 int main(int argc,char** argv)try{
-    check(argc==12,"directory trace cuts shards pairs clients ops span limit gc hold");
+    check(argc==12||argc==13,"directory trace cuts shards pairs clients ops span limit gc hold [heap|concat]");
     size_t shards=std::stoull(argv[4]),pairs=std::stoull(argv[5]),clients=std::stoull(argv[6]),ops=std::stoull(argv[7]),span=std::stoull(argv[8]),limit=std::stoull(argv[9]);
     std::string gc=argv[10],hold=argv[11];
     check(shards>=1&&shards<=64&&pairs>=16&&pairs<=16000&&clients>=1&&clients<=64&&ops>=16&&ops<=100000&&limit>=1&&limit<=1024&&span>=limit&&span<=pairs,"bounds");
     check((gc=="full"||gc=="dirty"||gc=="budget")&&(hold=="0"||hold=="1"),"GC/hold");
     rdb::Options opts{16,0,256,shards,rdb::RangeMerge::heap};
+    if(argc==13){std::string mode=argv[12];check(mode=="heap"||mode=="concat","merge");if(mode=="concat")opts.range_merge=rdb::RangeMerge::concat;}
     opts.dirty_gc=gc!="full";opts.gc_budget=gc=="budget"?8:0;
     std::ifstream plan(argv[3]);check(bool(plan),"cuts open");size_t cut=0,previous=0;
     while(plan>>cut){check(cut>previous&&cut<pairs,"cut order");opts.split_keys.push_back(key(2*cut));previous=cut;}
