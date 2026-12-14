@@ -234,6 +234,16 @@ struct Engine::Impl{
             auto b=encode(image_magic,ts,w);
             FD out(::open(temp.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600));
             write_all(out.fd,b.data(),b.size());fault("checkpoint-written");sync(out.fd);fault("checkpoint-synced");
+            // Explicit test-only bounded gate for deterministic suffix races.
+            if(const char* gate=std::getenv("RDB_CHECKPOINT_TEST_GATE")){
+                constexpr char marker[]="CHECKPOINT GATE\n";
+                write_all(STDOUT_FILENO,reinterpret_cast<const uint8_t*>(marker),sizeof(marker)-1);
+                auto deadline=Clock::now()+std::chrono::seconds(30);
+                while(!std::filesystem::exists(gate)){
+                    check(Clock::now()<deadline,"checkpoint test gate timeout");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
             elapsed(background_time,t);return b.size();
         });
     }
