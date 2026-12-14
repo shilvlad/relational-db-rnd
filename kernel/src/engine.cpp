@@ -138,6 +138,8 @@ struct Engine::Impl{
     U published=0,base=0;
     Sz live=0;
     std::atomic<U> wal_bytes{0},wal_syncs{0},checkpoint_bytes{0},checkpoints{0};
+    std::atomic<U> gc_visits{0},gc_removed{0},gc_ns{0},gc_pending{0};
+    U sweep_visits=0,sweep_removed=0,sweep_pending=0; // single writer only
     std::mutex qm;
     std::condition_variable work,ack;
     std::deque<Request*> queue;
@@ -145,6 +147,7 @@ struct Engine::Impl{
     std::thread writer;
     Impl(const std::filesystem::path& d,Options o):dir(d),path(d/"data.rdb"),temp(d/"checkpoint.tmp"),lock(::open((d/"LOCK").c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0600)),opts(o){
         check(opts.batch>=1&&opts.batch<=1024&&opts.wait_us<=1000000&&opts.shards>=1&&opts.shards<=64&&opts.range_page>=1&&opts.range_page<=256,"invalid options");
+        check(!opts.gc_budget||opts.dirty_gc,"GC budget requires dirty GC");
         if(!opts.split_keys.empty()){
             check(opts.split_keys.size()+1==opts.shards,"split count must equal shards minus one");
             for(Sz i=0;i<opts.split_keys.size();++i){
@@ -193,26 +196,34 @@ struct Engine::Impl{
         if(opts.dirty_gc){
             // Process only keys with historical versions or a tombstone.
             // Each key appears at most once; pinned survivors stay queued.
-            Sz count=s.dirty.size();
+            Sz count=opts.gc_budget?std::min(opts.gc_budget,s.dirty.size()):s.dirty.size();
+            sweep_visits+=count;
             while(count--){
                 auto k=std::move(s.dirty.front());s.dirty.pop_front();
                 auto i=rows.find(k);check(i!=rows.end()&&i->second.gc_queued,"dirty GC invariant");
-                auto& c=i->second;c.gc(h);
-                if(!c.live()&&c.latest()<=h){rows.erase(i);continue;}
+                auto& c=i->second;auto before=c.versions.size();c.gc(h);sweep_removed+=before-c.versions.size();
+                if(!c.live()&&c.latest()<=h){sweep_removed+=c.versions.size();rows.erase(i);continue;}
                 if(c.versions.size()>1||!c.live())s.dirty.push_back(std::move(k));
                 else c.gc_queued=false;
             }
-            return;
+            sweep_pending+=s.dirty.size();return;
         }
         for(auto i=rows.begin();i!=rows.end();){
-            i->second.gc(h);
-            if(!i->second.live()&&i->second.latest()<=h)i=rows.erase(i);else ++i;
+            ++sweep_visits;auto before=i->second.versions.size();i->second.gc(h);sweep_removed+=before-i->second.versions.size();
+            if(!i->second.live()&&i->second.latest()<=h){sweep_removed+=i->second.versions.size();i=rows.erase(i);}else {if(i->second.versions.size()>1||!i->second.live())++sweep_pending;++i;}
         }
     }
     void gc(){
-        if(shards.size()==1){std::unique_lock l(state);sweep(*shards[0],active.empty()?published:active.begin()->first);return;}
-        U h;{std::shared_lock l(state);h=active.empty()?published:active.begin()->first;}
-        for(auto& s:shards){std::unique_lock l(s->mutex);sweep(*s,h);}
+        auto begin=std::chrono::steady_clock::now();sweep_visits=sweep_removed=sweep_pending=0;
+        if(shards.size()==1){std::unique_lock l(state);sweep(*shards[0],active.empty()?published:active.begin()->first);}
+        else{
+            U h;{std::shared_lock l(state);h=active.empty()?published:active.begin()->first;}
+            for(auto& s:shards){std::unique_lock l(s->mutex);sweep(*s,h);}
+        }
+        gc_visits.fetch_add(sweep_visits,std::memory_order_relaxed);
+        gc_removed.fetch_add(sweep_removed,std::memory_order_relaxed);
+        gc_pending.store(sweep_pending,std::memory_order_relaxed);
+        gc_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count(),std::memory_order_relaxed);
     }
     void release(U ts){std::unique_lock l(state);auto i=active.find(ts);check(i!=active.end(),"snapshot release");if(!--i->second)active.erase(i);}
     U submit(U ts,const BlobWrites& w,const std::set<std::string>& guards,const std::set<std::string>& prefixes){
@@ -272,6 +283,7 @@ struct Engine::Impl{
 };
 Engine::Engine(const std::filesystem::path& d,Options o):p(std::make_shared<Impl>(d,o)){}
 Engine::~Engine()=default;
+Diagnostics Engine::diagnostics()const{return {p->gc_visits.load(),p->gc_removed.load(),p->gc_ns.load(),p->gc_pending.load()};}
 Metrics Engine::metrics()const{return {p->wal_bytes.load(),p->wal_syncs.load(),p->checkpoint_bytes.load(),p->checkpoints.load()};}
 Engine::Transaction::Transaction(std::shared_ptr<Impl> owner,Lsn ts):p(std::move(owner)),timestamp(ts){}
 Engine::Transaction::~Transaction(){if(open)close();}
