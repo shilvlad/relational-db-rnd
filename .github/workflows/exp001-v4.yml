@@ -1,0 +1,35 @@
+name: EXP-001 equal CPU budget
+on:
+  pull_request:
+    paths:
+      - 'experiments/exp001/v4/**'
+      - '.github/workflows/exp001-v4.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Matched direct and routed traces
+        run: python3 experiments/exp001/v4/run.py --workers 1,2,4 --keys 1024,65536 --rates 10000,100000,500000 --duration-ms 50 --workloads uniform,local,hot --write-pct 20 --batches 8 --capacities 64 --trials 2 --out results/exp001-v4
+      - name: Pinned two-thread smoke
+        run: python3 experiments/exp001/v4/run.py --workers 1 --keys 1024 --rates 10000,100000 --duration-ms 50 --workloads uniform,hot --batches 1,8 --pin --first-touch worker --trials 1 --out results/exp001-v4-pinned
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exp001-v4
+          path: |
+            results/exp001-v4/*.csv
+            results/exp001-v4/*.json
+            results/exp001-v4-pinned/*.csv
+            results/exp001-v4-pinned/*.json
+  race-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: python3 experiments/exp001/v4/run.py --workers 1,2 --keys 1024 --rates 10000,100000 --duration-ms 10 --workloads uniform,local,hot --write-pct 50 --batches 1,8 --capacities 4 --transports mutex,spsc --trials 1 --tsan --out results/exp001-v4-tsan
