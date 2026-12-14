@@ -5,7 +5,7 @@
 #include <string>
 int main(int argc,char** argv){
     try{
-        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap|paged] [--range-page N] [--split-key-hex HEX (repeat)] [--gc full|dirty] [--gc-budget N] [--short-publish 0|1] [--split-snapshots 0|1] [--short-writer 0|1]\n";return 2;}
+        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap|paged] [--range-page N] [--split-key-hex HEX (repeat)] [--gc full|dirty] [--gc-budget N] [--short-publish 0|1] [--split-snapshots 0|1] [--short-writer 0|1] [--targeted-ack 0|1]\n";return 2;}
         rdb::Options opts;
         for(int i=2;i<argc;i+=2){
             std::string key=argv[i],n=argv[i+1];
@@ -42,6 +42,7 @@ int main(int argc,char** argv){
             else if(key=="--short-publish"&&value<=1)opts.short_publish=value;
             else if(key=="--split-snapshots"&&value<=1)opts.split_snapshots=value;
             else if(key=="--short-writer"&&value<=1)opts.short_writer=value;
+            else if(key=="--targeted-ack"&&value<=1)opts.targeted_ack=value;
             else throw std::runtime_error("invalid option");
         }
         rdb::Engine engine(argv[1],opts);rdb::Session session(engine);
