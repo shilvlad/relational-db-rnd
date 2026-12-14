@@ -1,0 +1,23 @@
+name: Durable sharded kernel pilot
+on:
+  pull_request:
+    paths:
+      - 'kernel/**'
+      - 'benchmarks/shards/**'
+      - '.github/workflows/kernel-shards.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S kernel -B build/kernel -DCMAKE_BUILD_TYPE=Release && cmake --build build/kernel -j2
+      - run: python3 benchmarks/shards/run.py --binary build/kernel/rdb-shard-bench --shards 1,4,8 --clients 1,4,8 --pairs 512,4096 --writes 0,20 --ranges 0,100 --ops 128 --trials 2 --out results/shards
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: durable-shards-pilot
+          path: results/shards/
