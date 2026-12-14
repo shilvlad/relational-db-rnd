@@ -18,7 +18,7 @@ inline constexpr std::size_t max_blob_bytes=4096;
 struct Commit {bool ok; Lsn lsn;};
 struct Metrics {std::uint64_t wal_bytes,wal_syncs,checkpoint_bytes,checkpoints;};
 enum class RangeMerge {bounded,heap,paged};
-struct Options {std::size_t batch=16,wait_us=100,checkpoint_every=256,shards=1;RangeMerge range_merge=RangeMerge::bounded;std::size_t range_page=16;};
+struct Options {std::size_t batch=16,wait_us=100,checkpoint_every=256,shards=1;RangeMerge range_merge=RangeMerge::bounded;std::size_t range_page=16;std::vector<std::string> split_keys={};};
 class Engine {
     struct Impl;
     std::shared_ptr<Impl> p;
