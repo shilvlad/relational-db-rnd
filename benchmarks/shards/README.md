@@ -1,0 +1,14 @@
+# MVP-03 — opt-in sharded durable kernel
+
+First integration candidate, not shard-per-core execution. Options.shards=1 (default) retains the single ordered map and global state latch; 2..64 hash-partition keys into independent ordered maps with local shared/exclusive mutexes. Direct point reads hold only the target shard latch. Writer remains unique: validate writes and catalog guards against snapshot and accepted batch; write/fsync WAL v5; install all versions; publish one LSN under the state latch; ACK. Existing snapshots cannot observe unpublished versions. Snapshot registration and publication stay global. GC samples oldest active snapshot before sweeping shards; new snapshots cannot predate that horizon. Single writer alone mutates maps, including checkpoint and validation; readers hold shared shard locks. No per-core pinning, actor ownership or distributed commit.
+
+Prefix scans visit every shard at the transaction snapshot, then overlay private writes. Ordered ranges use bounded ordered merge, retaining at most limit rows overall, but may read up to limit visible non-overridden rows per shard. This costs more than one-map early termination; hash partitioning is not necessarily good for range-heavy workloads. Existing on-disk format unchanged; shard count can change at restart. Checkpoint and recovery rebuild maps from the same sorted key/value stream. DDL guards scan all shards. Full SQL regression, pinned snapshots, ordered range overlay, cross-shard guards, concurrent committed deltas and 1↔8 reopen tests; deterministic crash suite for both layouts. No change to SI or durability.
+
+```bash
+cmake -S kernel -B build/kernel -DCMAKE_BUILD_TYPE=Release
+cmake --build build/kernel -j
+ctest --test-dir build/kernel --output-on-failure
+python3 benchmarks/shards/run.py --binary build/kernel/rdb-shard-bench --shards 1,4,8 --clients 1,4,8 --pairs 512,4096 --writes 0,20 --ranges 0,100 --ops 128 --trials 2 --out results/shards
+```
+
+Native API, closed-loop, identical trace and durability; per transaction reads paired counters (invariant), optional ordered range checks, or updates pair; count only acknowledged writes; verify exact final state and reopen with different shard count. Group commit 16/no artificial delay, checkpoint 256. Setup and verification excluded from timer; operation p99 includes begin/end and conflicts; wall TPS includes thread join, not setup/reopen. The read-only range flag selects the fraction by ordinal modulo 100, not an independent random trace. All data in memory, no SQL/protocol overhead in this comparison. Same process CPU affinity, no exclusive cores or explicit thread pinning. Hosted CI pilot is not architecture acceptance. Next: improve range merge, isolate global snapshot/GC/WAL contention, compare queue scheduling separately, then dedicated host and SQL benchmark with identical options.
