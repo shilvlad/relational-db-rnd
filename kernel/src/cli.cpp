@@ -5,10 +5,17 @@
 #include <string>
 int main(int argc,char** argv){
     try{
-        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N]\n";return 2;}
+        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap]\n";return 2;}
         rdb::Options opts;
         for(int i=2;i<argc;i+=2){
-            std::string key=argv[i],n=argv[i+1];std::size_t value=0;
+            std::string key=argv[i],n=argv[i+1];
+            if(key=="--range-merge"){
+                if(n=="heap")opts.range_merge=rdb::RangeMerge::heap;
+                else if(n=="bounded")opts.range_merge=rdb::RangeMerge::bounded;
+                else throw std::runtime_error("invalid range merge");
+                continue;
+            }
+            std::size_t value=0;
             auto [end,ec]=std::from_chars(n.data(),n.data()+n.size(),value);
             if(ec!=std::errc{}||end!=n.data()+n.size())throw std::runtime_error("invalid option value");
             if(key=="--checkpoint-every")opts.checkpoint_every=value;

@@ -3,6 +3,7 @@
 import os,pathlib,selectors,struct,subprocess,tempfile,time
 P=pathlib.Path
 SHARDS='1'
+MERGE='bounded'
 def crc(data):
     c=0xffffffff
     for b in data:
@@ -35,10 +36,10 @@ def decode(path):
     assert lsn is not None
     return lsn,values,len(data)-off
 def run(binary,d,sql,cp=1):
-    return subprocess.run([str(binary),str(d),"--checkpoint-every",str(cp),"--shards",SHARDS],input=sql,text=True,capture_output=True,timeout=20)
+    return subprocess.run([str(binary),str(d),"--checkpoint-every",str(cp),"--shards",SHARDS,"--range-merge",MERGE],input=sql,text=True,capture_output=True,timeout=20)
 def kill(binary,d,stage):
     env=os.environ.copy();env["RDB_FAULT"]=stage
-    p=subprocess.Popen([str(binary),str(d),"--checkpoint-every","1","--shards",SHARDS],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
+    p=subprocess.Popen([str(binary),str(d),"--checkpoint-every","1","--shards",SHARDS,"--range-merge",MERGE],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
     p.stdin.write(b"BEGIN;\nDELETE FROM t WHERE id = 1;\nINSERT INTO t VALUES (2, 20, '', false);\nINSERT INTO t VALUES (3, -30, NULL, NULL);\nCOMMIT;\n");p.stdin.flush()
     sel=selectors.DefaultSelector();sel.register(p.stdout,selectors.EVENT_READ)
     data=b"";end=time.monotonic()+15
@@ -134,4 +135,5 @@ def main(binary):
 if __name__=="__main__":
     import sys
     if len(sys.argv)>2:SHARDS=sys.argv[2]
+    if len(sys.argv)>3:MERGE=sys.argv[3]
     main(sys.argv[1])

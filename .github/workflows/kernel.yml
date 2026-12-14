@@ -23,6 +23,7 @@ jobs:
       - run: ctest --test-dir build/kernel --output-on-failure
       - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli
       - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli 8
+      - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli 8 heap
   tsan:
     runs-on: ubuntu-latest
     timeout-minutes: 10

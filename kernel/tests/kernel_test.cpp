@@ -1,5 +1,6 @@
 #include "rdb/sql.hpp"
 #include <atomic>
+#include <algorithm>
 #include <array>
 #include <barrier>
 #include <filesystem>
@@ -12,7 +13,8 @@
 namespace {
 using namespace rdb;
 std::size_t test_shards=1;
-Options config(Options o={}){o.shards=test_shards;return o;}
+RangeMerge test_merge=RangeMerge::bounded;
+Options config(Options o={}){o.shards=test_shards;o.range_merge=test_merge;return o;}
 void check(bool v,const char* msg){if(!v)throw std::runtime_error(msg);}
 template<class F>void fails(F f){bool failed=false;try{f();}catch(const std::runtime_error&){failed=true;}check(failed,"expected failure");}
 struct Temp{
@@ -379,6 +381,37 @@ void shard_ranges(){
     // Same WAL format: reopen with a different in-memory shard count.
     {auto o=config();o.shards=test_shards==1?8:1;Engine e(d.path,o);auto t=e.begin();check(t.read_blob("p:0999")=="new"&&!t.read_blob(keys[0])&&t.read_blob(keys[2])=="changed"&&t.scan_blob("p:").size()==126,"repartition recovery");}
 }
+void differential_ranges(){
+    Temp d;
+    Engine e(d.path,config({8,0,16}));
+    BlobWrites initial;
+    for(unsigned i=0;i<256;++i){
+        std::string k="b:"+std::to_string(1000+i);
+        if(i%7==0)k.push_back('\0');
+        if(i%11==0)k.push_back(static_cast<char>(255));
+        initial[k]=i%5==0?Blob{}:Blob(i%32+1,static_cast<char>(i));
+    }
+    {auto t=e.begin();t.apply_blob(initial);check(t.commit().ok,"range fixture");}
+    auto old=e.begin();
+    BlobWrites current=initial;
+    {auto t=e.begin();unsigned i=0;for(auto& [k,v]:initial){if(i%3==0){t.erase(k);current.erase(k);}else if(i%3==1){t.write_blob(k,"updated");current[k]="updated";}++i;}
+     t.write_blob("b:0999","new");current["b:0999"]="new";check(t.commit().ok,"range update");}
+    auto now=e.begin();
+    unsigned i=0;for(auto& [k,v]:initial){if(i%13==0){now.erase(k);current.erase(k);}else if(i%13==1){now.write_blob(k,"private");current[k]="private";}++i;}
+    now.write_blob("b:2000","private insert");current["b:2000"]="private insert";
+    std::mt19937 rng(914);
+    for(unsigned j=0;j<320;++j){
+        std::string lower="b:"+std::to_string(980+rng()%300),upper="b:"+std::to_string(980+rng()%300);
+        if(j%4==0){lower="";upper="z";}
+        if(j%7==0)std::swap(lower,upper);
+        for(auto rev:{false,true})for(std::size_t limit:{0,1,3,16,128,1000}){
+            auto expected=[&](const BlobWrites& model){std::vector<std::pair<std::string,Blob>> result;for(auto& [k,v]:model)if(k>=lower&&k<upper&&v)result.emplace_back(k,*v);if(rev)std::reverse(result.begin(),result.end());if(result.size()>limit)result.resize(limit);return result;};
+            check(old.range_blob(lower,upper,rev,limit)==expected(initial),"old differential range");
+            check(now.range_blob(lower,upper,rev,limit)==expected(current),"private differential range");
+        }
+    }
+    now.rollback();old.rollback();
+}
 void concurrent(){
     Temp d;std::vector<std::vector<unsigned>> totals(4,std::vector<unsigned>(16));
     {
@@ -396,11 +429,11 @@ void concurrent(){
             ++finished;
         });
         gate.arrive_and_wait();
-        do{auto tx=e.begin();auto before=tx.scan("k:");std::this_thread::yield();check(tx.scan("k:")==before,"repeatable range scan");}while(finished.load()!=4);
+        do{auto tx=e.begin();auto before=tx.scan("k:");std::this_thread::yield();check(tx.scan("k:")==before,"repeatable range scan");auto a=tx.range_blob("k:","l:",false,8);std::this_thread::yield();check(tx.range_blob("k:","l:",false,8)==a,"repeatable ordered range");}while(finished.load()!=4);
         for(auto& t:writers)t.join();
         auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"committed deltas");}
     }
     {Engine e(d.path,config());auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"concurrent replay");}}
 }
 }
-int main(int argc,char** argv){try{if(argc==2)test_shards=std::stoull(argv[1]);dynamic_keys();sql();typed();indexes();queries();legacy_indexes();ordered_indexes();joins();shard_ranges();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv){try{if(argc>=2)test_shards=std::stoull(argv[1]);if(argc>=3&&std::string(argv[2])=="heap")test_merge=RangeMerge::heap;dynamic_keys();sql();typed();indexes();queries();legacy_indexes();ordered_indexes();joins();shard_ranges();differential_ranges();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
