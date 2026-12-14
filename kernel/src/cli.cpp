@@ -5,7 +5,7 @@
 #include <string>
 int main(int argc,char** argv){
     try{
-        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap|paged|concat] [--range-page N] [--split-key-hex HEX (repeat)] [--gc full|dirty] [--gc-budget N] [--short-publish 0|1] [--split-snapshots 0|1] [--short-writer 0|1] [--targeted-ack 0|1]\n";return 2;}
+        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap|paged|concat] [--range-page N] [--split-key-hex HEX (repeat)] [--gc full|dirty] [--gc-budget N] [--short-publish 0|1] [--split-snapshots 0|1] [--short-writer 0|1] [--targeted-ack 0|1] [--wait-us N] [--profile-commits 0|1] [--background-checkpoint 0|1] [--idle-gc-ms N]\n";return 2;}
         rdb::Options opts;
         for(int i=2;i<argc;i+=2){
             std::string key=argv[i],n=argv[i+1];
@@ -44,12 +44,21 @@ int main(int argc,char** argv){
             else if(key=="--split-snapshots"&&value<=1)opts.split_snapshots=value;
             else if(key=="--short-writer"&&value<=1)opts.short_writer=value;
             else if(key=="--targeted-ack"&&value<=1)opts.targeted_ack=value;
+            else if(key=="--wait-us")opts.wait_us=value;
+            else if(key=="--profile-commits"&&value<=1)opts.profile_commits=value;
+            else if(key=="--background-checkpoint"&&value<=1)opts.background_checkpoint=value;
+            else if(key=="--idle-gc-ms")opts.idle_gc_ms=value;
             else throw std::runtime_error("invalid option");
         }
         rdb::Engine engine(argv[1],opts);rdb::Session session(engine);
         bool failed=false;std::string line;
         while(std::getline(std::cin,line)){
             if(line.find_first_not_of(" \t\r\n")==std::string::npos)continue;
+            if(line==".commit-profile"){
+                auto m=engine.commit_profile();
+                std::cout<<"{\"batches\":"<<m.batches<<",\"requests\":"<<m.requests<<",\"accepted\":"<<m.accepted<<",\"queue_ns\":"<<m.queue_ns<<",\"validation_ns\":"<<m.validation_ns<<",\"encode_ns\":"<<m.encode_ns<<",\"write_ns\":"<<m.write_ns<<",\"sync_ns\":"<<m.sync_ns<<",\"install_ns\":"<<m.install_ns<<",\"ack_ns\":"<<m.ack_ns<<",\"checkpoint_ns\":"<<m.checkpoint_ns<<",\"background_checkpoint_ns\":"<<m.background_checkpoint_ns<<",\"checkpoint_skipped\":"<<m.checkpoint_skipped<<"}\n"<<std::flush;
+                continue;
+            }
             if(line==".diagnostics"){
                 auto m=engine.diagnostics();
                 std::cout<<"{\"gc_visits\":"<<m.gc_visits<<",\"gc_removed\":"<<m.gc_removed<<",\"gc_ns\":"<<m.gc_ns<<",\"gc_pending\":"<<m.gc_pending<<"}\n"<<std::flush;
