@@ -5,12 +5,15 @@
 #include <string>
 int main(int argc,char** argv){
     try{
-        if(argc!=2&&argc!=4){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N]\n";return 2;}
+        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N]\n";return 2;}
         rdb::Options opts;
-        if(argc==4){
-            if(std::string(argv[2])!="--checkpoint-every")throw std::runtime_error("invalid option");
-            std::string n=argv[3];auto [end,ec]=std::from_chars(n.data(),n.data()+n.size(),opts.checkpoint_every);
-            if(ec!=std::errc{}||end!=n.data()+n.size())throw std::runtime_error("invalid checkpoint interval");
+        for(int i=2;i<argc;i+=2){
+            std::string key=argv[i],n=argv[i+1];std::size_t value=0;
+            auto [end,ec]=std::from_chars(n.data(),n.data()+n.size(),value);
+            if(ec!=std::errc{}||end!=n.data()+n.size())throw std::runtime_error("invalid option value");
+            if(key=="--checkpoint-every")opts.checkpoint_every=value;
+            else if(key=="--shards")opts.shards=value;
+            else throw std::runtime_error("invalid option");
         }
         rdb::Engine engine(argv[1],opts);rdb::Session session(engine);
         bool failed=false;std::string line;

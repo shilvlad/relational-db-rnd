@@ -17,7 +17,7 @@ using BlobWrites=std::map<std::string,std::optional<Blob>>;
 inline constexpr std::size_t max_blob_bytes=4096;
 struct Commit {bool ok; Lsn lsn;};
 struct Metrics {std::uint64_t wal_bytes,wal_syncs,checkpoint_bytes,checkpoints;};
-struct Options {std::size_t batch=16,wait_us=100,checkpoint_every=256;};
+struct Options {std::size_t batch=16,wait_us=100,checkpoint_every=256,shards=1;};
 class Engine {
     struct Impl;
     std::shared_ptr<Impl> p;
