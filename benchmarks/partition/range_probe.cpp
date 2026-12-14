@@ -46,7 +46,7 @@ int main(int argc,char** argv)try{
                 good=good&&(fresh.range_blob(lo,hi,rev,n)==oracle(overlay,lo,hi,rev,n));comparisons+=2;
             }}
             writer.join();check(good,"range differential");fresh.rollback();old.rollback();
-            auto t=e.begin();current["outside"]=std::string(8,'\0');current["outside"]=t.read_blob("outside");check(t.scan_blob("")==current,"final state");
+            auto t=e.begin();check(t.read("outside")==127,"writer delta");current["outside"]=std::string(1, char(127))+std::string(7,'\0');check(t.scan_blob("")==current,"final state");
         }
         {Engine e(path);auto t=e.begin();check(t.scan_blob("")==current,"reopen state");}
     }
