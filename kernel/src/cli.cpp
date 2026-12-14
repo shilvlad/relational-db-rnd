@@ -5,7 +5,7 @@
 #include <string>
 int main(int argc,char** argv){
     try{
-        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap|paged] [--range-page N] [--split-key-hex HEX (repeat)]\n";return 2;}
+        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap|paged] [--range-page N] [--split-key-hex HEX (repeat)] [--gc full|dirty]\n";return 2;}
         rdb::Options opts;
         for(int i=2;i<argc;i+=2){
             std::string key=argv[i],n=argv[i+1];
@@ -14,6 +14,12 @@ int main(int argc,char** argv){
                 else if(n=="paged")opts.range_merge=rdb::RangeMerge::paged;
                 else if(n=="bounded")opts.range_merge=rdb::RangeMerge::bounded;
                 else throw std::runtime_error("invalid range merge");
+                continue;
+            }
+            if(key=="--gc"){
+                if(n=="dirty")opts.dirty_gc=true;
+                else if(n=="full")opts.dirty_gc=false;
+                else throw std::runtime_error("invalid GC mode");
                 continue;
             }
             if(key=="--split-key-hex"){
