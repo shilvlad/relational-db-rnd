@@ -25,6 +25,7 @@
 #include <cstring>
 #include <array>
 #include <sstream>
+#include <fstream>
 using U=uint64_t;
 using I=int64_t;
 using Clock=std::chrono::steady_clock;
@@ -139,6 +140,13 @@ struct Client{
     void update(U k,I v){auto s=exec("UPDATE accounts SET balance = "+std::to_string(v)+" WHERE id = "+std::to_string(k)+";");check(s=="UPDATE 1","update row count");}
     void abort(){if(pg)exec("ROLLBACK;");else{try{exec("ROLLBACK;");}catch(const std::runtime_error& e){if(std::string(e.what())!="no active transaction")throw;}}}
 };
+struct Proc{U ticks=0,rss=0;};
+Proc sample_process(pid_t pid){
+    std::ifstream f("/proc/"+std::to_string(pid)+"/stat");std::string line;check(bool(std::getline(f,line)),"cannot read process stat");
+    auto end=line.rfind(')');check(end!=std::string::npos,"stat shape");
+    std::istringstream in(line.substr(end+1));std::vector<std::string> fields;std::string v;while(in>>v)fields.push_back(v);
+    check(fields.size()>21,"stat fields");return {std::stoull(fields[11])+std::stoull(fields[12]),std::stoull(fields[21])*static_cast<U>(::sysconf(_SC_PAGESIZE))/1024};
+}
 struct Op{U a;bool write;bool reverse;};
 struct Sample{U ns,scheduled_ns,lag_ns;bool write,ok;};
 struct Worker{std::unique_ptr<Client> client;std::vector<Op> trace;std::vector<Sample> samples;std::vector<I> deltas;};
@@ -168,6 +176,11 @@ int main(int argc,char** argv)try{
     struct rusage usage_before{},usage_after{};check(getrusage(RUSAGE_SELF,&usage_before)==0,"getrusage");
     auto wal_pos=[&](){auto s=admin.exec("SELECT pg_current_wal_insert_lsn();",true);auto slash=s.find('/');check(slash!=std::string::npos,"WAL LSN format");return (std::stoull(s.substr(0,slash),nullptr,16)<<32)+std::stoull(s.substr(slash+1),nullptr,16);};
     U pg_before=is_rdb?0:wal_pos();
+    std::vector<pid_t> server_pids;
+    if(socket)server_pids.push_back(server->pid);
+    if(!is_rdb){server_pids.push_back(PQbackendPID(admin.pg.get()));for(auto& w:workers)server_pids.push_back(PQbackendPID(w.client->pg.get()));}
+    auto sample_servers=[&](){Proc sum;for(auto pid:server_pids){auto x=sample_process(pid);sum.ticks+=x.ticks;sum.rss+=x.rss;}return sum;};
+    auto server_before=sample_servers();
     auto start=Clock::now();
     std::barrier gate(static_cast<std::ptrdiff_t>(clients+1),[&]() noexcept{start=Clock::now()+std::chrono::milliseconds(10);});
     std::atomic<bool> failed=false;std::mutex errors;std::string error;
@@ -205,6 +218,7 @@ int main(int argc,char** argv)try{
     U wall=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
     check(!failed,error.c_str());
     check(getrusage(RUSAGE_SELF,&usage_after)==0,"getrusage");
+    auto server_after=sample_servers();
     U pg_after=is_rdb?0:wal_pos();
     auto micros=[](const timeval& t){return I(t.tv_sec)*1000000+I(t.tv_usec);};
     I cpu=micros(usage_after.ru_utime)+micros(usage_after.ru_stime)-micros(usage_before.ru_utime)-micros(usage_before.ru_stime);
@@ -221,7 +235,7 @@ int main(int argc,char** argv)try{
         for(U k=0;k<keys;++k)check(c.read(k)==expected[k],"restart oracle");
         check(after.wal_bytes>=before.wal_bytes&&after.wal_syncs>=before.wal_syncs&&after.wal_syncs-before.wal_syncs<=successful_writes,"WAL counts");
     }
-    std::cout<<"META,"<<wall<<','<<after.wal_bytes-before.wal_bytes<<','<<after.wal_syncs-before.wal_syncs<<','<<after.checkpoint_bytes-before.checkpoint_bytes<<','<<after.checkpoints-before.checkpoints<<','<<pg_after-pg_before<<','<<cpu<<','<<usage_after.ru_maxrss<<'\n';
+    std::cout<<"META,"<<wall<<','<<after.wal_bytes-before.wal_bytes<<','<<after.wal_syncs-before.wal_syncs<<','<<after.checkpoint_bytes-before.checkpoint_bytes<<','<<after.checkpoints-before.checkpoints<<','<<pg_after-pg_before<<','<<cpu<<','<<usage_after.ru_maxrss<<','<<server_after.ticks-server_before.ticks<<','<<server_after.rss<<','<<::sysconf(_SC_CLK_TCK)<<'\n';
     for(U i=0;i<clients;++i)for(U j=0;j<ops;++j){auto s=workers[i].samples[j];std::cout<<i<<','<<j<<','<<s.ns<<','<<s.scheduled_ns<<','<<s.lag_ns<<','<<s.write<<','<<s.ok<<'\n';}
     return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
