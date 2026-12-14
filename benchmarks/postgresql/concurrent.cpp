@@ -6,6 +6,8 @@
 #include <chrono>
 #include <charconv>
 #include <filesystem>
+#include <fstream>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -70,7 +72,15 @@ int main(int argc,char** argv)try{
     check(schema.starts_with("rdb_conc_")&&std::all_of(schema.begin(),schema.end(),[](char c){return (c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_';}),"schema");
     U clients=std::stoull(argv[4]),ops=std::stoull(argv[5]),keys=std::stoull(argv[6]),hot=std::stoull(argv[7]),wp=std::stoull(argv[8]),seed=std::stoull(argv[9]),batch=std::stoull(argv[10]),delay=std::stoull(argv[11]);
     check(clients>=1&&clients<=64&&ops>=16&&ops<=100000&&keys>=2&&keys<=16384&&keys%2==0&&hot<=100&&wp<=100&&batch>=1&&batch<=1024&&delay<=1000000,"bounds");
-    std::unique_ptr<rdb::Engine> engine;if(is_rdb)engine=std::make_unique<rdb::Engine>(argv[2],rdb::Options{batch,delay,256});
+    std::string profile=std::getenv("RDB_BENCH_PROFILE")?std::getenv("RDB_BENCH_PROFILE"):"";
+    check(profile.empty()||profile=="baseline"||profile=="dirty"||profile=="background"||profile=="combined"||profile=="no-checkpoint","benchmark profile");
+    rdb::Options options{batch,delay,256};
+    options.profile_commits=!profile.empty();
+    options.dirty_gc=profile=="dirty"||profile=="combined";
+    options.background_checkpoint=profile=="background"||profile=="combined";
+    options.idle_gc_ms=options.dirty_gc?10:0;
+    if(profile=="no-checkpoint")options.checkpoint_every=0;
+    std::unique_ptr<rdb::Engine> engine;if(is_rdb)engine=std::make_unique<rdb::Engine>(argv[2],options);
     Client admin(engine.get(),schema);
     admin.exec("CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL);");
     for(U k=0;k<keys;k++){if(k%128==0)admin.exec("BEGIN;");admin.exec("INSERT INTO accounts VALUES ("+std::to_string(k)+", "+std::to_string(initial)+");");if(k%128==127||k+1==keys)admin.exec("COMMIT;");}
@@ -83,7 +93,7 @@ int main(int argc,char** argv)try{
         // Same untimed warmup; no modifications.
         w.client->exec("BEGIN;");check(w.client->read(0)==initial,"warmup");w.client->exec("COMMIT;");
     }
-    rdb::Metrics before{};if(is_rdb)before=engine->metrics();
+    rdb::Metrics before{};rdb::CommitProfile profile_before{};rdb::Diagnostics gc_before{};if(is_rdb){before=engine->metrics();profile_before=engine->commit_profile();gc_before=engine->diagnostics();}
     struct rusage usage_before{},usage_after{};check(getrusage(RUSAGE_SELF,&usage_before)==0,"getrusage");
     auto wal_pos=[&](){auto s=admin.exec("SELECT pg_current_wal_insert_lsn();",true);auto slash=s.find('/');check(slash!=std::string::npos,"WAL LSN format");return (std::stoull(s.substr(0,slash),nullptr,16)<<32)+std::stoull(s.substr(slash+1),nullptr,16);};
     U pg_before=is_rdb?0:wal_pos();
@@ -121,6 +131,15 @@ int main(int argc,char** argv)try{
     auto micros=[](const timeval& t){return I(t.tv_sec)*1000000+I(t.tv_usec);};
     I cpu=micros(usage_after.ru_utime)+micros(usage_after.ru_stime)-micros(usage_before.ru_utime)-micros(usage_before.ru_stime);
     rdb::Metrics after{};if(is_rdb)after=engine->metrics();
+    if(is_rdb&&!profile.empty()){
+        auto a=engine->commit_profile(),b=profile_before;
+        auto gc=engine->diagnostics();
+        std::ofstream out(std::filesystem::path(argv[2])/"commit-profile.csv");
+        check(bool(out),"profile open");
+        out<<"batches,requests,accepted,queue_ns,validation_ns,encode_ns,write_ns,sync_ns,install_ns,ack_ns,checkpoint_ns,background_checkpoint_ns,checkpoint_skipped,gc_visits,gc_ns,gc_pending\n";
+        out<<a.batches-b.batches<<','<<a.requests-b.requests<<','<<a.accepted-b.accepted<<','<<a.queue_ns-b.queue_ns<<','<<a.validation_ns-b.validation_ns<<','<<a.encode_ns-b.encode_ns<<','<<a.write_ns-b.write_ns<<','<<a.sync_ns-b.sync_ns<<','<<a.install_ns-b.install_ns<<','<<a.ack_ns-b.ack_ns<<','<<a.checkpoint_ns-b.checkpoint_ns<<','<<a.background_checkpoint_ns-b.background_checkpoint_ns<<','<<a.checkpoint_skipped-b.checkpoint_skipped<<','<<gc.gc_visits-gc_before.gc_visits<<','<<gc.gc_ns-gc_before.gc_ns<<','<<gc.gc_pending<<'\n';
+        out.close();check(bool(out),"profile write");
+    }
     U successful_writes=0;
     for(const auto& w:workers){check(w.samples.size()==ops,"sample count");for(auto s:w.samples)successful_writes+=s.write&&s.ok;}
     for(U k=0;k<keys;++k){I expected=initial;for(auto& w:workers)expected+=w.deltas[k];check(admin.read(k)==expected,"final committed delta oracle");}
