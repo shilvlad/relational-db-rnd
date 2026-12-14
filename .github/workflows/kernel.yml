@@ -22,6 +22,7 @@ jobs:
       - run: cmake --build build/kernel -j2
       - run: ctest --test-dir build/kernel --output-on-failure
       - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli
+      - run: python3 kernel/tests/crash_test.py build/kernel/rdb-cli 8
   tsan:
     runs-on: ubuntu-latest
     timeout-minutes: 10
