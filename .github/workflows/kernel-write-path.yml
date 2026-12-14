@@ -1,0 +1,27 @@
+name: Kernel write path and wire smoke
+on:
+  pull_request:
+    paths:
+      - 'kernel/**'
+      - 'benchmarks/postgresql/concurrent.cpp'
+      - 'benchmarks/postgresql/write_path.py'
+      - '.github/workflows/kernel-write-path.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y postgresql-client-16 libpq-dev
+      - run: cmake -S kernel -B build/kernel -DCMAKE_BUILD_TYPE=Release && cmake --build build/kernel -j2
+      - run: ctest --test-dir build/kernel --output-on-failure -R 'kernel-wire-test|kernel-background-checkpoint-test'
+      - run: g++ -std=c++20 -O3 -Wall -Wextra -Werror -pthread -Ikernel/include -I"$(pg_config --includedir)" benchmarks/postgresql/concurrent.cpp build/kernel/librdb.a -L"$(pg_config --libdir)" -lpq -o build/concurrent
+      - run: python3 benchmarks/postgresql/write_path.py --binary build/concurrent --clients 1,4,8 --writes 20,100 --keys 512 --ops 128 --trials 2 --out results/write-path
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: write-path-smoke
+          path: results/write-path/
