@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <poll.h>
+#include <netinet/tcp.h>
 #include <unistd.h>
 #include <cerrno>
 #include <csignal>
@@ -49,8 +50,8 @@ std::string take_cstr(const std::string& b,size_t& pos){
 }
 void msg(int fd,char type,const std::string& body){
     require(body.size()<=16*1024*1024,"response message too large");
-    std::string header(1,type);u32(header,static_cast<uint32_t>(4+body.size()));
-    send_all(fd,header.data(),header.size());if(!body.empty())send_all(fd,body.data(),body.size());
+    std::string frame(1,type);u32(frame,static_cast<uint32_t>(4+body.size()));frame+=body;
+    send_all(fd,frame.data(),frame.size());
 }
 bool packet(int fd,std::string& body,uint32_t cap){
     std::string h(4,'\0');if(!read_exact(fd,h.data(),4))return false;
@@ -179,6 +180,8 @@ int main(int argc,char** argv)try{
             if(fd<0&&errno==EINTR)continue;
             require(fd>=0,"accept failed");
             if(connections.size()>=max_clients){::close(fd);continue;}
+            int nodelay=1;
+            if(::setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&nodelay,sizeof(nodelay))!=0){::close(fd);continue;}
             auto c=std::make_unique<Connection>();c->fd=fd;auto* ptr=c.get();
             try{
                 c->thread=std::thread([ptr,&engine]{
