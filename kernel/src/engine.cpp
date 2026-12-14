@@ -97,13 +97,15 @@ struct Version{U ts;Opt value;};
 // Whole-blob versions are the typed-row reference layout.
 struct Cell{
     std::deque<Version> versions;
+    bool gc_queued=false;
+    bool live()const{return !versions.empty()&&versions.back().value.has_value();}
     U latest()const{return versions.empty()?0:versions.back().ts;}
     Opt current()const{return versions.empty()?Opt{}:versions.back().value;}
     const Blob* visible(U ts)const{auto i=std::upper_bound(versions.begin(),versions.end(),ts,[](U t,const Version& v){return t<v.ts;});if(i==versions.begin())return nullptr;const auto& v=std::prev(i)->value;return v?&*v:nullptr;}
     Opt read(U ts)const{if(auto* v=visible(ts))return *v;return {};}
     void gc(U h){while(versions.size()>1&&versions[1].ts<=h)versions.pop_front();}
 };
-struct Shard{mutable std::shared_mutex mutex;std::map<std::string,Cell> rows;};
+struct Shard{mutable std::shared_mutex mutex;std::map<std::string,Cell> rows;std::deque<std::string> dirty;};
 struct Request{U snapshot;const BlobWrites& writes;const std::set<std::string>& guards;const std::set<std::string>& prefix_guards;bool done=false;U lsn=0;};
 }
 struct Engine::Impl{
@@ -180,11 +182,31 @@ struct Engine::Impl{
         {std::shared_lock l(state);ts=published;for(auto& s:shards)for(const auto& [k,c]:s->rows)if(auto v=c.current())w.emplace(k,v);}
         replace(ts,w,true);
     }
+    void install(Shard& s,const std::string& k,U ts,const Opt& v){
+        auto& cell=s.rows[k];cell.versions.push_back({ts,v});
+        if(opts.dirty_gc&&!cell.gc_queued&&(cell.versions.size()>1||!cell.live())){
+            s.dirty.push_back(k);cell.gc_queued=true;
+        }
+    }
     void sweep(Shard& s,U h){
         auto& rows=s.rows;
+        if(opts.dirty_gc){
+            // Process only keys with historical versions or a tombstone.
+            // Each key appears at most once; pinned survivors stay queued.
+            Sz count=s.dirty.size();
+            while(count--){
+                auto k=std::move(s.dirty.front());s.dirty.pop_front();
+                auto i=rows.find(k);check(i!=rows.end()&&i->second.gc_queued,"dirty GC invariant");
+                auto& c=i->second;c.gc(h);
+                if(!c.live()&&c.latest()<=h){rows.erase(i);continue;}
+                if(c.versions.size()>1||!c.live())s.dirty.push_back(std::move(k));
+                else c.gc_queued=false;
+            }
+            return;
+        }
         for(auto i=rows.begin();i!=rows.end();){
             i->second.gc(h);
-            if(!i->second.current()&&i->second.latest()<=h)i=rows.erase(i);else ++i;
+            if(!i->second.live()&&i->second.latest()<=h)i=rows.erase(i);else ++i;
         }
     }
     void gc(){
@@ -226,7 +248,7 @@ struct Engine::Impl{
                     for(const auto& [k,v]:r->writes){
                         auto& rows=shard(k).rows;auto i=rows.find(k);
                         if(touched.contains(k)||(i!=rows.end()&&i->second.latest()>r->snapshot)){conflict=true;break;}
-                        proposed+=int(v.has_value())-int(i!=rows.end()&&i->second.current().has_value());
+                        proposed+=int(v.has_value())-int(i!=rows.end()&&i->second.live());
                     }
                     if(conflict||proposed>int64_t(max_keys))continue;
                     check(proposed>=0&&next!=UINT64_MAX,"commit bounds");
@@ -239,7 +261,7 @@ struct Engine::Impl{
                 fault("before-wal");
                 if(const char* s=std::getenv("RDB_FAULT");s&&std::string(s)=="partial-wal"){write_all(file->fd,bytes.data(),17);fault("partial-wal");}
                 write_all(file->fd,bytes.data(),bytes.size());fault("wal-written");sync(file->fd);wal_bytes.fetch_add(bytes.size(),std::memory_order_relaxed);wal_syncs.fetch_add(1,std::memory_order_relaxed);fault("wal-synced");
-                {std::unique_lock l(state);for(auto* r:accepted)for(const auto& [k,v]:r->writes){auto& s=shard(k);std::unique_lock guard(s.mutex,std::defer_lock);if(shards.size()>1)guard.lock();s.rows[k].versions.push_back({r->lsn,v});}published=next;live=next_live;}
+                {std::unique_lock l(state);for(auto* r:accepted)for(const auto& [k,v]:r->writes){auto& s=shard(k);std::unique_lock guard(s.mutex,std::defer_lock);if(shards.size()>1)guard.lock();install(s,k,r->lsn,v);}published=next;live=next_live;}
                 fault("published");
             }
             {std::lock_guard l(qm);for(auto* r:batch)r->done=true;}ack.notify_all();
