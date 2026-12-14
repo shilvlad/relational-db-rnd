@@ -5,7 +5,7 @@
 #include <string>
 int main(int argc,char** argv){
     try{
-        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap|paged] [--range-page N] [--split-key-hex HEX (repeat)] [--gc full|dirty]\n";return 2;}
+        if(argc<2||argc%2!=0){std::cerr<<"usage: rdb-cli EXISTING_DATABASE_DIRECTORY [--checkpoint-every N] [--shards N] [--range-merge bounded|heap|paged] [--range-page N] [--split-key-hex HEX (repeat)] [--gc full|dirty] [--gc-budget N]\n";return 2;}
         rdb::Options opts;
         for(int i=2;i<argc;i+=2){
             std::string key=argv[i],n=argv[i+1];
@@ -38,12 +38,18 @@ int main(int argc,char** argv){
             if(key=="--checkpoint-every")opts.checkpoint_every=value;
             else if(key=="--shards")opts.shards=value;
             else if(key=="--range-page")opts.range_page=value;
+            else if(key=="--gc-budget")opts.gc_budget=value;
             else throw std::runtime_error("invalid option");
         }
         rdb::Engine engine(argv[1],opts);rdb::Session session(engine);
         bool failed=false;std::string line;
         while(std::getline(std::cin,line)){
             if(line.find_first_not_of(" \t\r\n")==std::string::npos)continue;
+            if(line==".diagnostics"){
+                auto m=engine.diagnostics();
+                std::cout<<"{\"gc_visits\":"<<m.gc_visits<<",\"gc_removed\":"<<m.gc_removed<<",\"gc_ns\":"<<m.gc_ns<<",\"gc_pending\":"<<m.gc_pending<<"}\n"<<std::flush;
+                continue;
+            }
             if(line==".metrics"){
                 auto m=engine.metrics();
                 std::cout<<"{\"wal_bytes\":"<<m.wal_bytes<<",\"wal_syncs\":"<<m.wal_syncs<<",\"checkpoint_bytes\":"<<m.checkpoint_bytes<<",\"checkpoints\":"<<m.checkpoints<<"}\n"<<std::flush;
