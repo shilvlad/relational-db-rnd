@@ -723,14 +723,50 @@ std::string statement(Parser& p,Engine::Transaction& tx,WireResult* wire){
         }while(p.take(","));
         p.expect(")");p.end();validate_schema(s);require(!tx.read_blob(catalog(t)),"table already exists");tx.write_blob(catalog(t),encode_schema(s));return "CREATE TABLE";
     }
+    if(p.take("drop")){
+        bool index=p.take("index");if(!index)p.expect("table");
+        auto name=p.name();p.end();
+        std::string t=name;
+        if(index){auto owner=tx.read_blob("n:"+name);require(owner.has_value(),"index does not exist");t=*owner;}
+        auto s=schema(tx,t);BlobWrites changes;
+        // Deleting an index must tombstone its physical keys, not just its name.
+        // Old snapshots still see the previous catalog and index versions.
+        auto remove_index=[&](const std::string& n,const std::string& pref){
+            changes["n:"+n]=std::nullopt;
+            for(const auto& [k,v]:tx.scan_blob(pref)){(void)v;changes[k]=std::nullopt;}
+        };
+        bool found=false;
+        for(auto& c:s.columns)if(!c.index_name.empty()&&(!index||c.index_name==name)){
+            remove_index(c.index_name,"x:"+c.index_name+":");c.index_name.clear();found=true;
+        }
+        for(auto it=s.ordered.begin();it!=s.ordered.end();){
+            if(!index||it->name==name){remove_index(it->name,ordered_prefix(*it));it=s.ordered.erase(it);found=true;}
+            else ++it;
+        }
+        if(index){require(found,"index catalog mismatch");changes[catalog(t)]=encode_schema(s);}
+        else{
+            for(const auto& [k,v]:tx.scan_blob(prefix(t))){(void)v;changes[k]=std::nullopt;}
+            changes[catalog(t)]=std::nullopt;
+        }
+        // Reject stale DDL if any row changed after its snapshot. Conversely, DML
+        // watches the catalog so it cannot commit against a dropped descriptor.
+        tx.watch_prefix(prefix(t));tx.apply_blob(std::move(changes));
+        return index?"DROP INDEX":"DROP TABLE";
+    }
     if(p.take("insert")){
         p.expect("into");auto t=p.name();auto s=schema(tx,t);std::vector<std::size_t> cols;
         if(p.take("(")){do{auto i=s.index(p.name());require(std::find(cols.begin(),cols.end(),i)==cols.end(),"duplicate insert column");cols.push_back(i);}while(p.take(","));p.expect(")");}
         else for(std::size_t i=0;i<s.columns.size();++i)cols.push_back(i);
-        p.expect("values");p.expect("(");Row row(s.columns.size());
-        for(std::size_t j=0;j<cols.size();++j){if(j)p.expect(",");row[cols[j]]=literal(p,s.columns[cols[j]]);}
-        p.expect(")");p.end();auto b=encode_row(s,row);auto k=key(t,std::get<Value>(row[s.pk]));require(!tx.read_blob(k),"duplicate primary key");
-        tx.watch_key(catalog(t));BlobWrites changes;changes[k]=std::move(b);index_changes(changes,s,nullptr,&row);tx.apply_blob(std::move(changes));return "INSERT 1";
+        p.expect("values");BlobWrites changes;std::size_t count=0;
+        // Parse and validate the entire statement before mutating the transaction.
+        do{
+            p.expect("(");Row row(s.columns.size());
+            for(std::size_t j=0;j<cols.size();++j){if(j)p.expect(",");row[cols[j]]=literal(p,s.columns[cols[j]]);}
+            p.expect(")");auto blob=encode_row(s,row);auto k=key(t,std::get<Value>(row[s.pk]));
+            require(!changes.contains(k)&&!tx.read_blob(k),"duplicate primary key");
+            changes.emplace(std::move(k),std::move(blob));index_changes(changes,s,nullptr,&row);++count;
+        }while(p.take(","));
+        p.end();tx.watch_key(catalog(t));tx.apply_blob(std::move(changes));return "INSERT "+std::to_string(count);
     }
     if(p.take("update")){
         auto t=p.name();auto s=schema(tx,t);p.expect("set");std::map<std::size_t,Field> updates;
