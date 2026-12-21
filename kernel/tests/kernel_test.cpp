@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
+#include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <random>
@@ -449,6 +450,20 @@ void partition_and_gc(){
     }
     {auto p=o;p.split_keys.clear();p.shards=8;Engine e(d.path,p);auto t=e.begin();check(t.read_blob("a")=="23"&&t.read_blob("b")=="11"&&!t.read_blob("ba"),"partition to hash recovery");}
 }
+void idle_gc_and_profile(){
+    Temp d;Options o{16,0,0,4};o.dirty_gc=true;o.gc_budget=2;o.idle_gc_ms=5;o.profile_commits=true;
+    Engine e(d.path,o);
+    {auto t=e.begin();t.write("a",0);check(t.commit().ok,"idle gc seed");}
+    auto old=e.begin();
+    for(int i=1;i<=16;++i){auto t=e.begin();t.write("a",i);check(t.commit().ok,"idle gc update");}
+    auto wait=[&](auto condition){auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);while(!condition()){check(std::chrono::steady_clock::now()<deadline,"idle GC timeout");std::this_thread::sleep_for(std::chrono::milliseconds(2));}};
+    wait([&]{return e.diagnostics().gc_pending>0;});
+    check(old.read("a")==0,"idle GC pinned history");
+    old.rollback();
+    wait([&]{return e.diagnostics().gc_pending==0&&e.diagnostics().gc_removed>=16;});
+    auto m=e.commit_profile();check(m.accepted==17&&m.requests==17&&m.batches==17&&m.sync_ns>0,"profile accounting");
+    auto t=e.begin();check(t.read("a")==16,"idle GC latest");
+}
 void concurrent(){
     Temp d;std::vector<std::vector<unsigned>> totals(4,std::vector<unsigned>(16));
     {
@@ -473,4 +488,4 @@ void concurrent(){
     {Engine e(d.path,config());auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"concurrent replay");}}
 }
 }
-int main(int argc,char** argv){try{if(argc>=2)test_shards=std::stoull(argv[1]);if(argc>=3){std::string mode=argv[2];if(mode=="heap")test_merge=RangeMerge::heap;else if(mode=="paged")test_merge=RangeMerge::paged;else if(mode=="concat"){test_merge=RangeMerge::concat;partitioned=true;optimized=true;}else if(mode=="concat-hash")test_merge=RangeMerge::concat;else if(mode=="optimized"||mode=="partitioned"){test_merge=RangeMerge::paged;optimized=true;partitioned=mode=="partitioned";}}dynamic_keys();sql();typed();indexes();queries();legacy_indexes();ordered_indexes();joins();shard_ranges();differential_ranges();partition_and_gc();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv){try{if(argc>=2)test_shards=std::stoull(argv[1]);if(argc>=3){std::string mode=argv[2];if(mode=="heap")test_merge=RangeMerge::heap;else if(mode=="paged")test_merge=RangeMerge::paged;else if(mode=="concat"){test_merge=RangeMerge::concat;partitioned=true;optimized=true;}else if(mode=="concat-hash")test_merge=RangeMerge::concat;else if(mode=="optimized"||mode=="partitioned"){test_merge=RangeMerge::paged;optimized=true;partitioned=mode=="partitioned";}}dynamic_keys();sql();typed();indexes();queries();legacy_indexes();ordered_indexes();joins();shard_ranges();differential_ranges();partition_and_gc();idle_gc_and_profile();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
