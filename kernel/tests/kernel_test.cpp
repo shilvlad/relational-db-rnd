@@ -79,6 +79,63 @@ void sql(){
     {Engine e(d.path,config());Session s(e);check(s.execute("SELECT * FROM accounts;")=="id\tvalue\n-2\t-9223372036854775808\n(1 rows)","SQL replay");
      check(s.execute("SELECT * FROM other;")=="id\tvalue\n3\t99\n(1 rows)","table namespaces");}
 }
+void batch_and_drop(){
+    Temp d;
+    {
+        Engine e(d.path,config({8,0,2}));Session a(e),b(e);
+        a.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, n INTEGER NOT NULL, label TEXT);");
+        a.execute("CREATE INDEX tn ON t (n);");
+        check(a.execute("INSERT INTO t (n,id,label) VALUES (10,1,'a'),(20,2,NULL),(10,3,'b');")=="INSERT 3","batch tag");
+        const auto all="SELECT id FROM t WHERE n = 10 ORDER BY id;";
+        check(a.execute(all)=="id\n1\n3\n(2 rows)","batch index");
+        fails([&]{a.execute("INSERT INTO t VALUES (4,10,'ok'),(1,20,'duplicate');");});
+        fails([&]{a.execute("INSERT INTO t VALUES (4,10,'ok'),(4,20,'duplicate');");});
+        fails([&]{a.execute("INSERT INTO t VALUES (4,10,'ok'),(5,NULL,'bad');");});
+        fails([&]{a.execute("INSERT INTO t VALUES (4,10,'ok'),(5,20,'bad') junk;");});
+        check(a.execute("SELECT COUNT(*) FROM t;")=="count\n3\n(1 rows)","bad batch no partial effect");
+        a.execute("BEGIN;");a.execute("INSERT INTO t VALUES (4,10,'prior');");
+        fails([&]{a.execute("INSERT INTO t VALUES (5,10,'ok'),(4,20,'duplicate');");});
+        check(a.execute(all)=="id\n1\n3\n4\n(3 rows)","prior statements preserved");
+        a.execute("ROLLBACK;");
+        a.execute("BEGIN;");b.execute("BEGIN;");
+        a.execute("INSERT INTO t VALUES (4,10,'winner'),(5,10,'winner');");
+        b.execute("INSERT INTO t VALUES (5,10,'loser'),(6,10,'loser');");
+        a.execute("COMMIT;");fails([&]{b.execute("COMMIT;");});
+        check(a.execute(all)=="id\n1\n3\n4\n5\n(4 rows)","conflicting batch atomic");
+        // A stale DDL must not silently miss row/index changes.
+        a.execute("BEGIN;");a.execute("DROP INDEX tn;");
+        b.execute("INSERT INTO t VALUES (6,20,NULL);");
+        fails([&]{a.execute("COMMIT;");});
+        check(a.execute("EXPLAIN "+std::string(all)).find("tn")!=std::string::npos,"failed drop invisible");
+        b.execute("BEGIN;");b.execute("UPDATE t SET n = 99 WHERE id = 1;");
+        a.execute("DROP INDEX tn;");fails([&]{b.execute("COMMIT;");});
+        check(a.execute("EXPLAIN "+std::string(all))=="Full Scan\nSort","drop plan");
+        {auto tx=e.begin();check(!tx.read_blob("n:tn")&&tx.scan_blob("y:tn:").empty(),"drop physical index keys");}
+        a.execute("CREATE INDEX tn ON t (n);");
+        b.execute("BEGIN;");
+        auto old=b.execute(all);
+        a.execute("BEGIN;");a.execute("DROP INDEX tn;");a.execute("ROLLBACK;");
+        check(a.execute("EXPLAIN "+std::string(all)).find("tn")!=std::string::npos,"rollback drop");
+        a.execute("DROP TABLE t;");
+        check(b.execute(all)==old&&b.execute("EXPLAIN "+std::string(all)).find("tn")!=std::string::npos,"pinned catalog/index");
+        fails([&]{a.execute("SELECT * FROM t;");});
+        b.execute("ROLLBACK;");
+        {auto tx=e.begin();check(!tx.read_blob("c:t")&&!tx.read_blob("n:tn")&&tx.scan_blob("r:t:").empty()&&tx.scan_blob("y:tn:").empty(),"drop table keys");}
+        a.execute("BEGIN;");a.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, n INTEGER);");
+        a.execute("CREATE INDEX tn ON t (n);");a.execute("INSERT INTO t VALUES (1,9),(2,9);");a.execute("COMMIT;");
+        a.execute("BEGIN;");a.execute("DROP TABLE t;");b.execute("UPDATE t SET n = 8 WHERE id = 1;");
+        fails([&]{a.execute("COMMIT;");});
+        check(b.execute("SELECT n FROM t WHERE id = 1;")=="n\n8\n(1 rows)","stale drop table rejected");
+        a.execute("BEGIN;");a.execute("DROP TABLE t;");a.execute("ROLLBACK;");
+        check(b.execute("SELECT COUNT(*) FROM t;")=="count\n2\n(1 rows)","drop rollback");
+        a.execute("DROP INDEX tn;");
+    }
+    {
+        Engine e(d.path,config());Session a(e);
+        check(a.execute("SELECT * FROM t ORDER BY id;")=="id\tn\n1\t8\n2\t9\n(2 rows)","batch/drop restart");
+        auto tx=e.begin();check(!tx.read_blob("n:tn")&&tx.scan_blob("y:tn:").empty(),"drop restart physical");
+    }
+}
 void typed(){
     Temp d;
     {
@@ -255,6 +312,8 @@ void legacy_indexes(){
         s.execute("UPDATE legacy SET v = -3 WHERE id = 1;");
         auto t=e.begin();check(!t.read_blob("x:old:i7:1")&&t.read_blob("x:old:i-3:1").has_value(),"legacy maintenance");
         check(s.execute("SELECT id FROM legacy WHERE v < 0;")=="id\n1\n(1 rows)","new index on legacy table");
+        t.rollback();s.execute("DROP INDEX old;");
+        auto verify=e.begin();check(verify.scan_blob("x:old:").empty()&&!verify.read_blob("n:old"),"legacy drop");
     }
 }
 void ordered_indexes(){
@@ -488,4 +547,4 @@ void concurrent(){
     {Engine e(d.path,config());auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"concurrent replay");}}
 }
 }
-int main(int argc,char** argv){try{if(argc>=2)test_shards=std::stoull(argv[1]);if(argc>=3){std::string mode=argv[2];if(mode=="heap")test_merge=RangeMerge::heap;else if(mode=="paged")test_merge=RangeMerge::paged;else if(mode=="concat"){test_merge=RangeMerge::concat;partitioned=true;optimized=true;}else if(mode=="concat-hash")test_merge=RangeMerge::concat;else if(mode=="optimized"||mode=="partitioned"){test_merge=RangeMerge::paged;optimized=true;partitioned=mode=="partitioned";}}dynamic_keys();sql();typed();indexes();queries();legacy_indexes();ordered_indexes();joins();shard_ranges();differential_ranges();partition_and_gc();idle_gc_and_profile();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv){try{if(argc>=2)test_shards=std::stoull(argv[1]);if(argc>=3){std::string mode=argv[2];if(mode=="heap")test_merge=RangeMerge::heap;else if(mode=="paged")test_merge=RangeMerge::paged;else if(mode=="concat"){test_merge=RangeMerge::concat;partitioned=true;optimized=true;}else if(mode=="concat-hash")test_merge=RangeMerge::concat;else if(mode=="optimized"||mode=="partitioned"){test_merge=RangeMerge::paged;optimized=true;partitioned=mode=="partitioned";}}dynamic_keys();sql();batch_and_drop();typed();indexes();queries();legacy_indexes();ordered_indexes();joins();shard_ranges();differential_ranges();partition_and_gc();idle_gc_and_profile();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
