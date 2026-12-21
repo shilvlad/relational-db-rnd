@@ -147,13 +147,15 @@ struct Connection{
 };
 }
 int main(int argc,char** argv)try{
-    require(argc>=2&&argc%2==0,"usage: rdb-server DATABASE_DIRECTORY [--port N] [--clients N] [--shards N]");
-    size_t port=55433,max_clients=16;Options options;
+    require(argc>=2&&argc%2==0,"usage: rdb-server DATABASE_DIRECTORY [--port N] [--clients N] [--shards N] [--checkpoint-every N] [--idle-timeout-sec N]");
+    size_t port=55433,max_clients=16,idle_timeout=60;Options options;
     for(int i=2;i<argc;i+=2){
         std::string k=argv[i];
-        if(k=="--port")port=number(argv[i+1],1,65535);
+        if(k=="--port")port=number(argv[i+1],0,65535);
         else if(k=="--clients")max_clients=number(argv[i+1],1,64);
         else if(k=="--shards")options.shards=number(argv[i+1],1,64);
+        else if(k=="--checkpoint-every")options.checkpoint_every=number(argv[i+1],0,1000000000);
+        else if(k=="--idle-timeout-sec")idle_timeout=number(argv[i+1],1,3600);
         else throw std::runtime_error("unknown server option");
     }
     std::signal(SIGINT,stop_signal);std::signal(SIGTERM,stop_signal);std::signal(SIGPIPE,SIG_IGN);
@@ -163,7 +165,9 @@ int main(int argc,char** argv)try{
     sockaddr_in address{};address.sin_family=AF_INET;address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);address.sin_port=htons(static_cast<uint16_t>(port));
     require(::bind(listener.fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0,"bind loopback failed");
     require(::listen(listener.fd,static_cast<int>(max_clients))==0,"listen failed");
-    std::cout<<"RDB experimental trust-only server on 127.0.0.1:"<<port<<std::endl;
+    socklen_t address_len=sizeof(address);
+    require(::getsockname(listener.fd,reinterpret_cast<sockaddr*>(&address),&address_len)==0,"getsockname");
+    std::cout<<"RDB experimental trust-only server on 127.0.0.1:"<<ntohs(address.sin_port)<<std::endl;
     std::vector<std::unique_ptr<Connection>> connections;connections.reserve(max_clients);
     auto reap=[&]{
         for(auto i=connections.begin();i!=connections.end();){
@@ -180,6 +184,11 @@ int main(int argc,char** argv)try{
             if(fd<0&&errno==EINTR)continue;
             require(fd>=0,"accept failed");
             if(connections.size()>=max_clients){::close(fd);continue;}
+            // Bound stalled reads/writes. This is a per-socket I/O timeout,
+            // not a query deadline or total-frame deadline.
+            timeval timeout{static_cast<time_t>(idle_timeout),0};
+            if(::setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout))!=0||
+               ::setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout))!=0){::close(fd);continue;}
             int nodelay=1;
             if(::setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&nodelay,sizeof(nodelay))!=0){::close(fd);continue;}
             auto c=std::make_unique<Connection>();c->fd=fd;auto* ptr=c.get();

@@ -58,18 +58,20 @@ class Client:
     def close(self):
         try:frame(self.s,b"X")
         finally:self.s.close()
-def launch(binary,db):
-    # Choose a short-lived ephemeral port; no external listener.
-    with socket.socket() as sock:sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]
-    p=subprocess.Popen([binary,str(db),"--port",str(port),"--clients","8"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-    end=time.monotonic()+15
-    while time.monotonic()<end:
-        check(p.poll() is None,"server exited: "+(p.stderr.read() if p.poll() is not None else ""))
-        try:
-            with socket.create_connection(("127.0.0.1",port),timeout=.2):pass
-            return p,port
-        except OSError:time.sleep(.02)
-    p.kill();p.wait();raise RuntimeError("server startup timeout")
+def launch(binary,db,timeout=60):
+    # Let the server bind an ephemeral port atomically.
+    import selectors
+    p=subprocess.Popen([binary,str(db),"--port","0","--clients","8","--idle-timeout-sec",str(timeout)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(p.stdout,selectors.EVENT_READ)
+            check(bool(sel.select(15)),"server startup timeout")
+            line=p.stdout.readline().strip()
+        prefix="RDB experimental trust-only server on 127.0.0.1:"
+        check(line.startswith(prefix),"server startup: "+line)
+        return p,int(line[len(prefix):])
+    except BaseException:
+        p.kill();p.wait();raise
 def stop(p):
     p.terminate()
     try:out,err=p.communicate(timeout=15)
@@ -85,6 +87,17 @@ def main(binary):
             a.query("INSERT INTO t VALUES (2, '', false, -7);")
             cols,rows,tag=a.query("SELECT * FROM t ORDER BY id;")
             check(cols==[("id",20,8),("label",25,-1),("active",16,1),("n",23,4)] and rows==[["1","O'Brien","t",None],["2","","f","-7"]] and tag=="SELECT 2","typed results")
+            check(a.query("INSERT INTO t VALUES (3,'a',true,1),(4,'b',false,2);")[2]=="INSERT 0 2","batch tag")
+            a.query("INSERT INTO t VALUES (5,'x',true,3),(3,'dup',true,4);",failure=b"duplicate primary key")
+            check(a.query("SELECT COUNT(*) FROM t;")[1]==[["4"]],"failed batch atomic")
+            a.query("CREATE INDEX t_n ON t (n);")
+            b.query("BEGIN;",b"T");a.query("DROP INDEX t_n;")
+            check(b.query("SELECT id FROM t WHERE n = 2;",b"T")[1]==[["4"]],"old snapshot after drop")
+            b.query("ROLLBACK;")
+            a.query("DELETE FROM t WHERE id >= 3;")
+            a.query("CREATE TABLE temp (id BIGINT PRIMARY KEY);")
+            check(a.query("DROP TABLE temp;")[2]=="DROP TABLE","drop table tag")
+            a.query("SELECT * FROM temp;",failure=b"table does not exist")
             a.query("BEGIN;",b"T");b.query("BEGIN;",b"T")
             a.query("UPDATE t SET n = 20 WHERE id = 1;",b"T")
             check(b.query("SELECT n FROM t WHERE id = 1;",b"T")[1]==[[None]],"uncommitted visibility")
@@ -126,6 +139,17 @@ def main(binary):
             a.query("DELETE FROM t WHERE id = 2;")
             check(a.query("SELECT COUNT(*) FROM t;")[1]==[["1"]],"post-restart write")
             a.close()
+        finally:stop(p)
+        # Idle transactions must release their snapshot and roll back.
+        p,port=launch(binary,db,timeout=2)
+        try:
+            a=Client(port)
+            a.query("BEGIN;",b"T");a.query("UPDATE t SET n = 123 WHERE id = 1;",b"T")
+            check(a.s.recv(1)==b"","idle connection closed")
+            a.s.close()
+            b=Client(port)
+            check(b.query("SELECT n FROM t WHERE id = 1;")[1]==[["20"]],"idle transaction rolled back")
+            b.close()
         finally:stop(p)
     print("PASS protocol startup, typed rows, two sessions, SI conflict, error recovery, shutdown and reopen")
 if __name__=="__main__":main(str(pathlib.Path(sys.argv[1]).resolve()))
