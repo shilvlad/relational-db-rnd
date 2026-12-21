@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Same TCP transport and libpq PQexec for both engines; exact SQL and restart oracle."""
+"""Same TCP transport and libpq simple or prepared queries; exact SQL and restart oracle."""
 import argparse
 import csv
 import ctypes as C
@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import platform
+import re
 import selectors
 import statistics
 import subprocess
@@ -31,6 +32,8 @@ class LibPQ:
         self.error = fn("PQerrorMessage", txt, ptr)
         self.finish = fn("PQfinish", None, ptr)
         self.exec = fn("PQexec", ptr, ptr, txt)
+        self.prepare = fn("PQprepare", ptr, ptr, txt, txt, integer, C.POINTER(C.c_uint32))
+        self.exec_prepared = fn("PQexecPrepared", ptr, ptr, txt, integer, C.POINTER(txt), C.POINTER(integer), C.POINTER(integer), integer)
         self.result_status = fn("PQresultStatus", integer, ptr)
         self.result_error = fn("PQresultErrorMessage", txt, ptr)
         self.clear = fn("PQclear", None, ptr)
@@ -45,6 +48,7 @@ class LibPQ:
 class Client:
     def __init__(self, pq, kind, port):
         self.pq, self.kind, self.tag = pq, kind, ""
+        self.prepared = {}
         # Explicit local TCP on both sides. No PG service/hostaddr overrides.
         opts = {"host": "127.0.0.1", "hostaddr": "127.0.0.1", "port": str(port),
                 "sslmode": "disable", "gssencmode": "disable", "connect_timeout": "10",
@@ -65,8 +69,30 @@ class Client:
             self.conn = None
 
     def run(self, sql, query=False):
+        return self.collect(self.pq.exec(self.conn,sql.encode()),query,sql)
+
+    def prepare_generated(self, sql):
+        # Only called with the benchmark's fixed numeric-only SQL generators
+        # (not user SQL). Each numeric literal becomes a typed parameter.
+        values=[]
+        def replace(m):
+            values.append(m.group().encode())
+            return "$"+str(len(values))
+        template=re.sub(r"(?<![A-Za-z0-9_])-?\d+(?![A-Za-z0-9_])",replace,sql)
+        if template not in self.prepared:
+            name=f"bench_{len(self.prepared)}".encode()
+            self.collect(self.pq.prepare(self.conn,name,template.encode(),0,None),False,template)
+            self.prepared[template]=name
+        return self.prepared[template],values
+
+    def run_prepared(self, spec, query=False):
+        name,values=spec
+        args=(C.c_char_p*len(values))(*values) if values else None
+        r=self.pq.exec_prepared(self.conn,name,len(values),args,None,None,0)
+        return self.collect(r,query,name.decode())
+
+    def collect(self, r, query, sql):
         pq = self.pq
-        r = pq.exec(self.conn, sql.encode())
         if not r:
             raise RuntimeError(pq.error(self.conn).decode(errors="replace"))
         try:
@@ -140,6 +166,7 @@ def main():
     p.add_argument("--ops",type=int,default=100)
     p.add_argument("--batch-rows",type=int,default=16)
     p.add_argument("--trials",type=int,default=3)
+    p.add_argument("--prepared",action="store_true",help="PQprepare outside timer; same PQexecPrepared for both engines")
     p.add_argument("--seed",type=int,default=12345)
     p.add_argument("--checkpoint-every",type=int,default=256)
     p.add_argument("--out",type=P,required=True)
@@ -149,10 +176,11 @@ def main():
             5*a.rows+2*a.ops*(1+a.batch_rows)+8<=65536 and 1<=a.trials<=30 and
             1<=a.pg_port<=65535 and 0<=a.checkpoint_every<=1000000000):
         p.error("invalid limits or RDB live-key cap")
+    if a.prepared and a.batch_rows*3>256:p.error("prepared batch supports <=85 rows (256 parameters)")
     a.out.mkdir(parents=True,exist_ok=True)
     pq=LibPQ()
     raw=[]
-    meta={"interfaces":"identical libpq PQexec, protocol v3 simple query, IPv4 loopback TCP, no TLS",
+    meta={"interfaces":("identical libpq PQprepare/PQexecPrepared, protocol v3 extended query" if a.prepared else "identical libpq PQexec, protocol v3 simple query")+", IPv4 loopback TCP, no TLS",
           "libpq_version":pq.version(),"platform":platform.platform(),"cpu_count":os.cpu_count(),
           "affinity":sorted(os.sched_getaffinity(0)),"rows":a.rows,"ops":a.ops,
           "batch_rows":a.batch_rows,"trials":a.trials,"seed":a.seed,
@@ -180,9 +208,10 @@ def main():
                     for k in range(1,33):c.run(f"SELECT id,balance FROM accounts WHERE id = {k};",True)
                     for name,i,k,b,v,k2 in trace:
                         stmts,expected,apply=operation(name,i,k,b,v,k2,a.rows,accounts,orders)
+                        specs=[c.prepare_generated(sql) for sql,_ in stmts] if a.prepared else None
                         start=time.perf_counter_ns()
-                        for sql,query in stmts:
-                            result=c.run(sql,query)
+                        for j,(sql,query) in enumerate(stmts):
+                            result=c.run_prepared(specs[j],query) if specs is not None else c.run(sql,query)
                             if sql.startswith("INSERT "):assert c.tag=="INSERT 0 1",c.tag
                             if sql.startswith("UPDATE "):assert c.tag=="UPDATE 1",c.tag
                         elapsed=time.perf_counter_ns()-start
@@ -193,8 +222,10 @@ def main():
                     for i in range(a.ops):
                         batch={a.rows+a.ops+i*a.batch_rows+j+1:((i+j)%32,(i*17+j)%10000) for j in range(a.batch_rows)}
                         sql="INSERT INTO accounts VALUES "+",".join(f"({k},{v[0]},{v[1]})" for k,v in batch.items())+";"
+                        spec=c.prepare_generated(sql) if a.prepared else None
                         start=time.perf_counter_ns()
-                        c.run(sql)
+                        if spec is not None:c.run_prepared(spec)
+                        else:c.run(sql)
                         elapsed=time.perf_counter_ns()-start
                         assert c.tag==f"INSERT 0 {a.batch_rows}",c.tag
                         accounts.update(batch)
@@ -230,5 +261,5 @@ def main():
         with (a.out/(name+".csv")).open("w",newline="") as f:
             w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
     (a.out/"environment.json").write_text(json.dumps(meta,indent=2))
-    print(f"PASS {len(raw)} measured operations (batch_insert counts statements, not rows)")
+    print(f"PASS {len(raw)} measured operations (batch_insert counts statements, not rows; mode={'prepared' if a.prepared else 'simple'})")
 if __name__=="__main__":main()

@@ -4,9 +4,11 @@
 #include <type_traits>
 #include <chrono>
 #include <bit>
+#include <bitset>
 #include <limits>
 #include <variant>
 #include <set>
+#include <span>
 #include <charconv>
 #include <cctype>
 #include <sstream>
@@ -18,38 +20,78 @@ namespace {
 void require(bool v,const char* msg){if(!v)throw std::runtime_error(msg);}
 bool alpha(char c){return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='_';}
 bool digit(char c){return c>='0'&&c<='9';}
+constexpr std::size_t max_parameters=256;
+bool numeric_oid(std::uint32_t oid){return oid==20||oid==23;}
+bool text_oid(std::uint32_t oid){return oid==25||oid==1043;}
+bool supported_oid(std::uint32_t oid){return numeric_oid(oid)||text_oid(oid)||oid==16;}
+Value parse_integer(const std::string& t){
+    Value v=0;auto [p,ec]=std::from_chars(t.data(),t.data()+t.size(),v);
+    require(ec==std::errc{}&&p==t.data()+t.size(),"invalid integer");return v;
+}
 struct Parser{
-    std::vector<std::string> tokens;std::size_t pos=0;
-    explicit Parser(const std::string& s){
-        require(s.size()<=65536,"statement too large");
+    std::vector<std::string> owned;std::span<const std::string> tokens;std::size_t pos=0;
+    WirePreparation* prepared;const WireValues* values;
+    std::bitset<max_parameters> used;
+    explicit Parser(const std::string& s,WirePreparation* prep=nullptr,const WireValues* bound=nullptr):prepared(prep),values(bound){
+        if(prepared&&values){tokens=prepared->tokens;return;}
+        require(s.size()<=(prepared?16384U:65536U),"statement too large");
         for(std::size_t i=0;i<s.size();){
             char c=s[i];if(std::isspace(static_cast<unsigned char>(c))){++i;continue;}
-            if(alpha(c)){std::string t;while(i<s.size()&&(alpha(s[i])||digit(s[i]))){t+=char(std::tolower(static_cast<unsigned char>(s[i++])));}tokens.push_back(t);}
-            else if(digit(c)||c=='-'){auto j=i++;while(i<s.size()&&digit(s[i]))++i;tokens.push_back(s.substr(j,i-j));}
+            if(alpha(c)){std::string t;while(i<s.size()&&(alpha(s[i])||digit(s[i]))){t+=char(std::tolower(static_cast<unsigned char>(s[i++])));}owned.push_back(t);}
+            else if(c=='$'&&prepared){
+                auto j=i++;require(i<s.size()&&digit(s[i])&&s[i]!='0',"invalid parameter number");
+                while(i<s.size()&&digit(s[i]))++i;
+                owned.push_back(s.substr(j,i-j));
+            }
+            else if(digit(c)||c=='-'){auto j=i++;while(i<s.size()&&digit(s[i]))++i;owned.push_back(s.substr(j,i-j));}
             else if(c=='\''){
                 std::string t(1,'\'');++i;bool closed=false;
                 while(i<s.size()){char q=s[i++];if(q=='\''){if(i<s.size()&&s[i]=='\''){++i;t+=q;}else{closed=true;break;}}else t+=q;}
-                require(closed,"unterminated string");tokens.push_back(std::move(t));
+                require(closed,"unterminated string");owned.push_back(std::move(t));
             }
             else if(c=='<'||c=='>'||c=='!'){
                 std::string t(1,c);++i;
                 if(i<s.size()&&(s[i]=='='||(c=='<'&&s[i]=='>')))t+=s[i++];
-                require(t!="!","invalid operator");tokens.push_back(std::move(t));
+                require(t!="!","invalid operator");owned.push_back(std::move(t));
             }
-            else if(std::string_view("(),=*;.").find(c)!=std::string_view::npos){tokens.emplace_back(1,c);++i;}
+            else if(std::string_view("(),=*;.").find(c)!=std::string_view::npos){owned.emplace_back(1,c);++i;}
             else throw std::runtime_error("unsupported SQL token");
         }
+        if(prepared){require(owned.size()<=4096,"prepared token limit");prepared->tokens=std::move(owned);tokens=prepared->tokens;}else tokens=owned;
     }
     bool take(std::string_view t){if(pos<tokens.size()&&tokens[pos]==t){++pos;return true;}return false;}
     void expect(std::string_view t){if(!take(t))throw std::runtime_error("expected "+std::string(t));}
     std::string next(){require(pos<tokens.size(),"unexpected end of SQL");return tokens[pos++];}
     std::string name(){auto t=next();require(!t.empty()&&alpha(t[0])&&t.size()<=63,"invalid identifier");return t;}
     std::string reference(){auto n=name();if(take("."))n+="."+name();return n;}
-    Value integer(){
-        auto t=next();Value v=0;auto [p,ec]=std::from_chars(t.data(),t.data()+t.size(),v);
-        require(ec==std::errc{}&&p==t.data()+t.size(),"invalid integer");return v;
+    bool describing()const{return prepared&&!values;}
+    bool has_parameter()const{return prepared&&pos<tokens.size()&&tokens[pos].starts_with("$");}
+    std::optional<std::string> parameter(std::uint32_t expected){
+        auto t=next();auto id=parse_integer(t.substr(1));
+        require(id>0&&id<=static_cast<Value>(max_parameters),"parameter number limit");
+        auto index=static_cast<std::size_t>(id-1);
+        auto& types=prepared->parameter_types;
+        if(describing()){
+            if(types.size()<=index)types.resize(index+1);
+            if(!types[index])types[index]=expected;
+        }
+        require(index<types.size(),"missing parameter type");auto oid=types[index];
+        require(supported_oid(oid)&&(oid==expected||(numeric_oid(oid)&&numeric_oid(expected))||(text_oid(oid)&&text_oid(expected))),"parameter type mismatch");
+        used.set(index);
+        if(describing())return expected==16?"false":numeric_oid(expected)?"0":"";
+        require(values&&index<values->size(),"missing parameter value");
+        const auto& value=(*values)[index];
+        if(value&&oid==23){auto n=parse_integer(*value);require(n>=INT32_MIN&&n<=INT32_MAX,"INTEGER parameter out of range");}
+        return value;
     }
-    void end(){take(";");require(pos==tokens.size(),"unexpected trailing SQL");}
+    Value integer(){
+        if(has_parameter()){auto v=parameter(20);require(v.has_value(),"NULL LIMIT/OFFSET unsupported");return parse_integer(*v);}
+        return parse_integer(next());
+    }
+    void end(){
+        take(";");require(pos==tokens.size(),"unexpected trailing SQL");
+        if(prepared)require(used.count()==prepared->parameter_types.size(),"unused or missing parameter number");
+    }
 };
 enum class Type:unsigned char{bigint=1,integer=2,boolean=3,text=4};
 using Field=std::variant<std::monostate,Value,bool,std::string>;
@@ -136,7 +178,16 @@ void validate_field(const Column& c,const Field& f){
 }
 Field literal(Parser& p,const Column& c){
     Field f;
-    if(p.take("null"))f=std::monostate{};
+    if(p.has_parameter()){
+        auto oid=c.type==Type::bigint?20U:c.type==Type::integer?23U:c.type==Type::boolean?16U:25U;
+        auto v=p.parameter(oid);
+        if(!v)f=std::monostate{};
+        else if(numeric_oid(oid))f=parse_integer(*v);
+        else if(oid==16){
+            if(*v=="t"||*v=="true"||*v=="1")f=true;
+            else{require(*v=="f"||*v=="false"||*v=="0","invalid BOOLEAN parameter");f=false;}
+        }else{require(v->find('\0')==std::string::npos,"NUL in TEXT parameter");f=*v;}
+    }else if(p.take("null"))f=std::monostate{};
     else if(c.type==Type::bigint||c.type==Type::integer)f=p.integer();
     else if(c.type==Type::boolean){if(p.take("true"))f=true;else{p.expect("false");f=false;}}
     else{auto t=p.next();require(!t.empty()&&t[0]=='\'',"TEXT literal required");f=t.substr(1);}
@@ -566,7 +617,29 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
     std::size_t limit=std::numeric_limits<std::size_t>::max(),offset=0;
     if(p.take("limit")){auto n=p.integer();require(n>=0,"negative LIMIT");limit=static_cast<std::size_t>(n);}
     if(p.take("offset")){auto n=p.integer();require(n>=0,"negative OFFSET");offset=static_cast<std::size_t>(n);}
-    p.end();auto chosen=join?Plan{}:plan(s,filters);
+    p.end();
+    if(wire){
+        if(explaining)wire->columns={{"QUERY PLAN",25,-1}};
+        else{
+        for(const auto& x:proj){
+            WireColumn col{x.label,25,-1};
+            if(x.agg==Agg::count){col.oid=20;col.size=8;}
+            else if(x.agg==Agg::sum||x.agg==Agg::avg)col.oid=1700;
+            else{
+                switch(s.columns[x.col].type){
+                    case Type::bigint:col.oid=20;col.size=8;break;
+                    case Type::integer:col.oid=23;col.size=4;break;
+                    case Type::boolean:col.oid=16;col.size=1;break;
+                    case Type::text:break;
+                }
+            }
+            wire->columns.push_back(std::move(col));
+        }
+        }
+    }
+    if(p.describing())return "";
+    if(p.prepared)require(wire&&wire->columns==p.prepared->columns,"prepared statement schema changed");
+    auto chosen=join?Plan{}:plan(s,filters);
     bool index_order=false,reverse=false;
     if(!join&&!grouped&&!sorts.empty()&&chosen.access!=Access::empty&&chosen.access!=Access::primary){
         Plan best;bool found=false;
@@ -664,20 +737,6 @@ std::string execute_select(Parser& p,Engine::Transaction& tx,bool explaining,boo
         std::ostringstream o;o<<description<<"\nrows_visited="<<stats.visited<<"\nindex_entries="<<stats.index_entries<<"\nrows_matched="<<matched<<"\nrows_before_limit="<<result.size()<<"\nrows_returned="<<count<<"\nexecution_ns="<<elapsed;if(index_order&&limit!=std::numeric_limits<std::size_t>::max())o<<"\nlimit_pushdown=true";if(join)o<<"\nleft_rows="<<js.left_rows<<"\nright_rows_visited="<<js.right_rows<<"\njoin_comparisons="<<js.comparisons<<"\njoin_probes="<<js.probes<<"\njoined_rows="<<js.joined;return explain_result(o.str());
     }
     if(wire){
-        for(const auto& x:proj){
-            WireColumn col{x.label,25,-1};
-            if(x.agg==Agg::count){col.oid=20;col.size=8;}
-            else if(x.agg==Agg::sum||x.agg==Agg::avg)col.oid=1700;
-            else{
-                switch(s.columns[x.col].type){
-                    case Type::bigint:col.oid=20;col.size=8;break;
-                    case Type::integer:col.oid=23;col.size=4;break;
-                    case Type::boolean:col.oid=16;col.size=1;break;
-                    case Type::text:break;
-                }
-            }
-            wire->columns.push_back(std::move(col));
-        }
         wire->rows.reserve(count);
         for(std::size_t j=begin;j<begin+count;++j){
             std::vector<std::optional<std::string>> row;
@@ -703,6 +762,7 @@ std::string statement(Parser& p,Engine::Transaction& tx,WireResult* wire){
         do{idx.cols.push_back(s.index(p.name()));}while(p.take(","));
         p.expect(")");p.end();require(!tx.read_blob("n:"+name),"index name already exists");
         s.ordered.push_back(idx);validate_schema(s);
+        if(p.describing())return "CREATE INDEX";
         BlobWrites changes;changes[catalog(t)]=encode_schema(s);changes["n:"+name]=t;
         tx.watch_prefix(prefix(t));
         for(const auto& [k,b]:tx.scan_blob(prefix(t))){
@@ -721,14 +781,14 @@ std::string statement(Parser& p,Engine::Transaction& tx,WireResult* wire){
             if(p.take("not")){p.expect("null");c.notnull=true;}
             s.columns.push_back(std::move(c));require(s.columns.size()<=max_columns,"column limit");
         }while(p.take(","));
-        p.expect(")");p.end();validate_schema(s);require(!tx.read_blob(catalog(t)),"table already exists");tx.write_blob(catalog(t),encode_schema(s));return "CREATE TABLE";
+        p.expect(")");p.end();validate_schema(s);require(!tx.read_blob(catalog(t)),"table already exists");if(p.describing())return "CREATE TABLE";tx.write_blob(catalog(t),encode_schema(s));return "CREATE TABLE";
     }
     if(p.take("drop")){
         bool index=p.take("index");if(!index)p.expect("table");
         auto name=p.name();p.end();
         std::string t=name;
         if(index){auto owner=tx.read_blob("n:"+name);require(owner.has_value(),"index does not exist");t=*owner;}
-        auto s=schema(tx,t);BlobWrites changes;
+        auto s=schema(tx,t);if(p.describing())return index?"DROP INDEX":"DROP TABLE";BlobWrites changes;
         // Deleting an index must tombstone its physical keys, not just its name.
         // Old snapshots still see the previous catalog and index versions.
         auto remove_index=[&](const std::string& n,const std::string& pref){
@@ -762,22 +822,22 @@ std::string statement(Parser& p,Engine::Transaction& tx,WireResult* wire){
         do{
             p.expect("(");Row row(s.columns.size());
             for(std::size_t j=0;j<cols.size();++j){if(j)p.expect(",");row[cols[j]]=literal(p,s.columns[cols[j]]);}
-            p.expect(")");auto blob=encode_row(s,row);auto k=key(t,std::get<Value>(row[s.pk]));
+            p.expect(")");auto blob=encode_row(s,row);if(p.describing()){++count;continue;}auto k=key(t,std::get<Value>(row[s.pk]));
             require(!changes.contains(k)&&!tx.read_blob(k),"duplicate primary key");
             changes.emplace(std::move(k),std::move(blob));index_changes(changes,s,nullptr,&row);++count;
         }while(p.take(","));
-        p.end();tx.watch_key(catalog(t));tx.apply_blob(std::move(changes));return "INSERT "+std::to_string(count);
+        p.end();if(p.describing())return "INSERT";tx.watch_key(catalog(t));tx.apply_blob(std::move(changes));return "INSERT "+std::to_string(count);
     }
     if(p.take("update")){
         auto t=p.name();auto s=schema(tx,t);p.expect("set");std::map<std::size_t,Field> updates;
         do{auto i=s.index(p.name());require(i!=s.pk,"cannot update primary key");p.expect("=");auto v=literal(p,s.columns[i]);require(updates.emplace(i,std::move(v)).second,"duplicate assignment");}while(p.take(","));
-        auto filters=predicates(p,s);require(!filters.empty(),"UPDATE requires WHERE");p.end();
+        auto filters=predicates(p,s);require(!filters.empty(),"UPDATE requires WHERE");p.end();if(p.describing())return "UPDATE";
         auto rows=select_rows(tx,t,s,filters,plan(s,filters));BlobWrites changes;
         for(const auto& [pk,old]:rows){auto next=old;for(const auto& [i,v]:updates)next[i]=v;changes[key(t,pk)]=encode_row(s,next);index_changes(changes,s,&old,&next);}
         tx.watch_key(catalog(t));tx.apply_blob(std::move(changes));return "UPDATE "+std::to_string(rows.size());
     }
     if(p.take("delete")){
-        p.expect("from");auto t=p.name();auto s=schema(tx,t);auto filters=predicates(p,s);require(!filters.empty(),"DELETE requires WHERE");p.end();
+        p.expect("from");auto t=p.name();auto s=schema(tx,t);auto filters=predicates(p,s);require(!filters.empty(),"DELETE requires WHERE");p.end();if(p.describing())return "DELETE";
         auto rows=select_rows(tx,t,s,filters,plan(s,filters));BlobWrites changes;
         for(const auto& [pk,row]:rows){changes[key(t,pk)]=std::nullopt;index_changes(changes,s,&row,nullptr);}
         tx.watch_key(catalog(t));tx.apply_blob(std::move(changes));return "DELETE "+std::to_string(rows.size());
@@ -799,28 +859,56 @@ std::string statement(Parser& p,Engine::Transaction& tx,WireResult* wire){
     throw std::runtime_error("unsupported SQL statement");
 }
 }
-std::string Session::execute_impl(const std::string& sql,WireResult* wire){
-    Parser p(sql);
+std::string Session::execute_impl(const std::string& sql,WireResult* wire,WirePreparation* prep,const WireValues* values){
+    Parser p(sql,prep,values);
     if(p.take("begin")){
-        p.end();require(!active,"transaction already active");active.reset(new Engine::Transaction(engine.begin()));return "BEGIN";
+        p.end();if(p.describing())return "BEGIN";
+        if(active&&implicit){implicit=false;return "BEGIN";}
+        require(!active,"transaction already active");active.reset(new Engine::Transaction(engine.begin()));return "BEGIN";
     }
     if(p.take("commit")){
-        p.end();require(bool(active),"no active transaction");auto c=active->commit();active.reset();require(c.ok,"transaction conflict or capacity limit");return "COMMIT "+std::to_string(c.lsn);
+        p.end();if(p.describing())return "COMMIT";
+        require(bool(active),"no active transaction");auto c=active->commit();active.reset();implicit=false;require(c.ok,"transaction conflict or capacity limit");return "COMMIT "+std::to_string(c.lsn);
     }
     if(p.take("rollback")){
-        p.end();require(bool(active),"no active transaction");active->rollback();active.reset();return "ROLLBACK";
+        p.end();if(p.describing())return "ROLLBACK";
+        require(bool(active),"no active transaction");active->rollback();active.reset();implicit=false;return "ROLLBACK";
     }
     if(active)return statement(p,*active,wire);
-    auto tx=engine.begin();auto result=statement(p,tx,wire);require(tx.commit().ok,"transaction conflict or capacity limit");return result;
+    auto tx=engine.begin();auto result=statement(p,tx,wire);
+    if(p.describing())tx.rollback();else require(tx.commit().ok,"transaction conflict or capacity limit");
+    return result;
 }
 std::string Session::execute(const std::string& sql){return execute_impl(sql,nullptr);}
-WireResult Session::execute_wire(const std::string& sql){
-    WireResult result;auto tag=execute_impl(sql,&result);
+static void wire_tag(WireResult& result,std::string tag){
     if(result.tag.empty()){
         if(tag.starts_with("INSERT "))tag="INSERT 0 "+tag.substr(7);
         else if(tag.starts_with("COMMIT "))tag="COMMIT";
         result.tag=std::move(tag);
     }
-    return result;
+}
+WireResult Session::execute_wire(const std::string& sql){
+    WireResult result;wire_tag(result,execute_impl(sql,&result));return result;
+}
+WirePreparation Session::prepare_wire(const std::string& sql,std::vector<std::uint32_t> types){
+    require(types.size()<=max_parameters,"parameter count limit");
+    for(auto oid:types)require(!oid||supported_oid(oid),"unsupported parameter type");
+    WirePreparation prep{sql,std::move(types),{}, {}};WireResult meta;
+    execute_impl(sql,&meta,&prep);prep.columns=std::move(meta.columns);return prep;
+}
+WireResult Session::execute_prepared(WirePreparation& prep,const WireValues& values){
+    require(values.size()==prep.parameter_types.size(),"parameter count mismatch");
+    // Parse cached tokens against the current transaction's schema. SELECT
+    // verifies output metadata before scanning; DML revalidates types/guards.
+    WireResult result;wire_tag(result,execute_impl(prep.sql,&result,&prep,&values));return result;
+}
+void Session::start_wire_cycle(){
+    if(!active){active.reset(new Engine::Transaction(engine.begin()));implicit=true;}
+}
+void Session::finish_wire_cycle(bool success){
+    if(!implicit)return;
+    implicit=false;
+    if(success){auto c=active->commit();active.reset();require(c.ok,"transaction conflict or capacity limit");}
+    else{active->rollback();active.reset();}
 }
 }
