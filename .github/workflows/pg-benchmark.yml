@@ -23,17 +23,32 @@ jobs:
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           mkdir -p "$RUNNER_TEMP/pg-socket"
           initdb -D "$RUNNER_TEMP/rdb-pg" -A trust --no-locale
-          pg_ctl -D "$RUNNER_TEMP/rdb-pg" -l "$RUNNER_TEMP/rdb-pg.log" -o "-h '' -k $RUNNER_TEMP/pg-socket -p 55432" -w start
+          pg_ctl -D "$RUNNER_TEMP/rdb-pg" -l "$RUNNER_TEMP/rdb-pg.log" -o "-h 127.0.0.1 -k $RUNNER_TEMP/pg-socket -p 55432" -w start
           echo "PGHOST=$RUNNER_TEMP/pg-socket" >> "$GITHUB_ENV"
           echo "PGPORT=55432" >> "$GITHUB_ENV"
           echo "PGDATABASE=postgres" >> "$GITHUB_ENV"
       - name: Matched workload pilot
         run: python3 benchmarks/postgresql/run.py --rdb build/kernel/rdb-cli --rows 512 --ops 40 --trials 3 --local-pg-process --out results/pg-pilot
+      - name: Same libpq TCP pilot
+        run: python3 benchmarks/postgresql/wire.py --rdb-server build/kernel/rdb-server --rows 512 --ops 40 --batch-rows 16 --trials 3 --out results/pg-wire-pilot
+      - name: Same libpq prepared TCP pilot
+        run: python3 benchmarks/postgresql/wire.py --rdb-server build/kernel/rdb-server --rows 512 --ops 40 --batch-rows 16 --trials 3 --prepared --out results/pg-prepared-pilot
+      - name: Native prepared ablation (no TCP or commit in timer)
+        run: |
+          mkdir -p results/rdb-plan-ablation
+          set -o pipefail
+          build/kernel/rdb-prepared-native 2000 5 | tee results/rdb-plan-ablation/native.txt
+      - name: Prepared plan cache ablation (same RDB durability and TCP)
+        run: python3 benchmarks/postgresql/wire.py --rdb-server build/kernel/rdb-server --rows 512 --ops 40 --batch-rows 16 --trials 3 --cache-ablation --out results/rdb-plan-ablation
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: pg-comparison-pilot
-          path: results/pg-pilot/
+          path: |
+            results/pg-pilot/
+            results/pg-wire-pilot/
+            results/pg-prepared-pilot/
+            results/rdb-plan-ablation/
       - name: Stop isolated PostgreSQL
         if: always()
         run: |

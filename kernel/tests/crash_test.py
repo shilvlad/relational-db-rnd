@@ -38,10 +38,11 @@ def decode(path):
     return lsn,values,len(data)-off
 def run(binary,d,sql,cp=1):
     return subprocess.run([str(binary),str(d),"--checkpoint-every",str(cp),"--shards",SHARDS,"--range-merge",MERGE]+EXTRA,input=sql,text=True,capture_output=True,timeout=20)
-def kill(binary,d,stage):
+def kill(binary,d,stage,sql=None):
     env=os.environ.copy();env["RDB_FAULT"]=stage
     p=subprocess.Popen([str(binary),str(d),"--checkpoint-every","1","--shards",SHARDS,"--range-merge",MERGE]+EXTRA,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
-    p.stdin.write(b"BEGIN;\nDELETE FROM t WHERE id = 1;\nINSERT INTO t VALUES (2, 20, '', false);\nINSERT INTO t VALUES (3, -30, NULL, NULL);\nCOMMIT;\n");p.stdin.flush()
+    if sql is None:sql=b"BEGIN;\nDELETE FROM t WHERE id = 1;\nINSERT INTO t VALUES (2, 20, '', false),(3, -30, NULL, NULL);\nCOMMIT;\n"
+    p.stdin.write(sql);p.stdin.flush()
     sel=selectors.DefaultSelector();sel.register(p.stdout,selectors.EVENT_READ)
     data=b"";end=time.monotonic()+15
     try:
@@ -113,6 +114,24 @@ def main(binary):
             assert final_lsn==lsn+1 and tail==0
             assert {k:v for k,v in final.items() if k.startswith(b"y:")}==expected|{index_key(40,4):b""}
         print(f"PASS indexed SQL: {len(stages)} additional SIGKILL boundaries and independent index/row replay")
+        # Exact DDL replay: a crash either keeps the entire table/catalog/index
+        # or removes the whole object. Drop only the index in a separate run.
+        for ddl in ("DROP INDEX tv;", "DROP TABLE t;"):
+            for stage in stages:
+                d=root/(ddl.split()[1]+"-"+stage);d.mkdir()
+                p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT, note TEXT, enabled BOOLEAN);\nINSERT INTO t VALUES (1, 10, 'old', true);\nCREATE INDEX tv ON t (value);\n")
+                assert p.returncode==0,p.stdout+p.stderr
+                lsn,before,tail=decode(d/"data.rdb")
+                assert lsn==3 and tail==0
+                kill(binary,d,stage,(ddl+"\n").encode())
+                committed=stage not in ("before-wal","partial-wal")
+                expected=before if not committed else old if ddl.startswith("DROP INDEX") else {}
+                lsn,vals,tail=decode(d/"data.rdb")
+                assert lsn==(4 if committed else 3) and vals==expected
+                p=run(binary,d,"SHOW TABLES;\n")
+                assert p.returncode==0,p.stdout+p.stderr
+                assert decode(d/"data.rdb")== (lsn,expected,0)
+        print(f"PASS DROP INDEX/TABLE: {2*len(stages)} SIGKILL boundaries and exact catalog/index/row replay")
         d=root/"corrupt";d.mkdir()
         p=run(binary,d,"CREATE TABLE t (id BIGINT PRIMARY KEY, value BIGINT, note TEXT, enabled BOOLEAN);\nINSERT INTO t VALUES (1, 10, 'old', true);\n",0)
         assert p.returncode==0
