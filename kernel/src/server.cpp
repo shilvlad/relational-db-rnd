@@ -117,7 +117,7 @@ std::string binary_result(uint32_t oid,const std::string& v){
     if(oid==25||oid==1043)return v;
     if(oid==16){require(v=="t"||v=="f","invalid BOOLEAN result");return std::string(1,v=="t"?1:0);}
     require(oid==20||oid==23,"unsupported binary result type");
-    int64_t n;auto [p,ec]=std::from_chars(v.data(),v.data()+v.size(),n);
+    int64_t n=0;auto [p,ec]=std::from_chars(v.data(),v.data()+v.size(),n);
     require(ec==std::errc{}&&p==v.data()+v.size(),"invalid integer result");
     if(oid==23)require(n>=INT32_MIN&&n<=INT32_MAX,"INTEGER result out of range");
     std::string b;auto bits=std::bit_cast<uint64_t>(n);
