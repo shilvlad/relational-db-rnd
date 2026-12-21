@@ -39,4 +39,19 @@ Uses Python standard library and system libpq (e.g. libpq5 in Ubuntu). Both side
 
 ### Prepared mode
 
-Use the same command with `--prepared --out results/pg-prepared-local`. Fixed numeric benchmark statements are parameterized (not arbitrary SQL); both engines use named PQprepare once per template outside the timed interval, then PQexecPrepared over identical TCP. Transaction boundaries are included in durable operations; each execution waits for Sync/ReadyForQuery. The existing independent oracle, affected-row tags, final state and RDB reopen checks are unchanged. Batch INSERT is capped at 85 rows in prepared mode (256 parameters). CI runs the same workload in simple and prepared modes and publishes separate artifacts. This measures client-facing service latency, not merely CPU execution or plan-cache speed; RDB caches lexical tokens but revalidates schema and plans each execution.
+Use the same command with `--prepared --out results/pg-prepared-local`. Fixed numeric benchmark statements are parameterized (not arbitrary SQL); both engines use named PQprepare once per template outside the timed interval, then PQexecPrepared over identical TCP. Transaction boundaries are included in durable operations; each execution waits for Sync/ReadyForQuery. The existing independent oracle, affected-row tags, final state and RDB reopen checks are unchanged. Batch INSERT is capped at 85 rows in prepared mode (256 parameters). CI runs the same workload in simple and prepared modes and publishes separate artifacts. This measures client-facing service latency, not merely CPU execution or plan-cache speed; RDB caches lexical tokens and selected compiled plans; exact transaction-local catalog comparison guards the compiled path. Other shapes and catalog mismatches use the generic parser.
+
+
+### RDB plan cache ablation
+
+Two paired experiments, with order alternated per trial:
+
+```sh
+# Same process, native Session API; no network or commit timed:
+build/kernel/rdb-prepared-native 2000 5
+# Same libpq TCP, fixtures, WAL, checkpoint policy and oracle, no PG needed:
+python3 benchmarks/postgresql/wire.py --rdb-server build/kernel/rdb-server \
+  --cache-ablation --rows 512 --ops 100 --batch-rows 16 --trials 5 --out results/rdb-plan-ablation
+```
+
+The native probe compares mean per-call nanoseconds within each trial, then reports medians of those means. It times point SELECT, key UPDATE and two-row INSERT inside one explicit transaction that rolls back; preparation, setup, oracle and rollback are untimed. This isolates the execution path, **not durable write throughput**. The TCP ablation compares sequential service rates (cache/generic), including durable commits, with the same restart oracle. It does not claim that their difference measures absolute network or WAL time. Uncached workloads provide noise/control cases; both arms build prepared metadata and differ only during execution. Neither pilot replaces dedicated hardware results.

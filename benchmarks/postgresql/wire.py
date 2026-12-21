@@ -107,10 +107,10 @@ class Client:
             pq.clear(r)
 
 class Server:
-    def __init__(self, binary, path, checkpoint):
+    def __init__(self, binary, path, checkpoint, plan_cache=True):
         self.log = tempfile.TemporaryFile()
         self.process = subprocess.Popen([str(binary), str(path), "--port", "0", "--clients", "4",
-                                         "--checkpoint-every", str(checkpoint)],
+                                         "--checkpoint-every", str(checkpoint), "--prepared-plan-cache", str(int(plan_cache))],
                                         stdout=subprocess.PIPE, stderr=self.log)
         try:
             with selectors.DefaultSelector() as sel:
@@ -167,6 +167,7 @@ def main():
     p.add_argument("--batch-rows",type=int,default=16)
     p.add_argument("--trials",type=int,default=3)
     p.add_argument("--prepared",action="store_true",help="PQprepare outside timer; same PQexecPrepared for both engines")
+    p.add_argument("--cache-ablation",action="store_true",help="compare RDB cached vs generic prepared on identical traces, no PG required")
     p.add_argument("--seed",type=int,default=12345)
     p.add_argument("--checkpoint-every",type=int,default=256)
     p.add_argument("--out",type=P,required=True)
@@ -176,27 +177,32 @@ def main():
             5*a.rows+2*a.ops*(1+a.batch_rows)+8<=65536 and 1<=a.trials<=30 and
             1<=a.pg_port<=65535 and 0<=a.checkpoint_every<=1000000000):
         p.error("invalid limits or RDB live-key cap")
+    if a.cache_ablation:a.prepared=True
     if a.prepared and a.batch_rows*3>256:p.error("prepared batch supports <=85 rows (256 parameters)")
     a.out.mkdir(parents=True,exist_ok=True)
     pq=LibPQ()
     raw=[]
+    variants=("rdb-cache","rdb-generic") if a.cache_ablation else ("rdb","pg")
+    labels=variants if a.cache_ablation else ("RDB","PG")
     meta={"interfaces":("identical libpq PQprepare/PQexecPrepared, protocol v3 extended query" if a.prepared else "identical libpq PQexec, protocol v3 simple query")+", IPv4 loopback TCP, no TLS",
           "libpq_version":pq.version(),"platform":platform.platform(),"cpu_count":os.cpu_count(),
           "affinity":sorted(os.sched_getaffinity(0)),"rows":a.rows,"ops":a.ops,
           "batch_rows":a.batch_rows,"trials":a.trials,"seed":a.seed,
-          "rdb_checkpoint_every":a.checkpoint_every,"pg_port":a.pg_port,"pg_settings":[]}
+          "rdb_checkpoint_every":a.checkpoint_every,"variants":variants,"cache_ablation":a.cache_ablation,"pg_port":a.pg_port,"pg_settings":[]}
     try:meta["commit"]=subprocess.check_output(["git","rev-parse","HEAD"],text=True,stderr=subprocess.DEVNULL).strip()
     except (OSError,subprocess.CalledProcessError):meta["commit"]="unavailable"
     for trial in range(a.trials):
         trace=list(cases(a.rows,a.ops,a.seed+trial))
-        for kind in (("rdb","pg") if trial%2==0 else ("pg","rdb")):
+        for variant in (variants if trial%2==0 else variants[::-1]):
+            kind="pg" if variant=="pg" else "rdb"
+            cache=variant!="rdb-generic"
             accounts,orders=fixture(a.rows)
             schema="rdb_wire_"+uuid.uuid4().hex
             with tempfile.TemporaryDirectory(prefix="rdb-wire-bench-",dir=a.data_dir) as d:
                 server=c=None
                 created=False
                 try:
-                    if kind=="rdb":server=Server(a.rdb_server.resolve(),d,a.checkpoint_every)
+                    if kind=="rdb":server=Server(a.rdb_server.resolve(),d,a.checkpoint_every,cache)
                     c=Client(pq,kind,server.port if server else a.pg_port)
                     if kind=="pg":
                         # Only unique schema created below is eligible for cleanup.
@@ -218,7 +224,7 @@ def main():
                         if expected is not None and result!=expected:
                             raise RuntimeError(f"{kind}/{name}: oracle mismatch")
                         if apply:apply()
-                        raw.append(dict(engine=kind,trial=trial,workload=name,operation=i,rows_written=2 if name=="durable" else int(apply is not None),latency_ns=elapsed))
+                        raw.append(dict(engine=variant,trial=trial,workload=name,operation=i,rows_written=2 if name=="durable" else int(apply is not None),latency_ns=elapsed))
                     for i in range(a.ops):
                         batch={a.rows+a.ops+i*a.batch_rows+j+1:((i+j)%32,(i*17+j)%10000) for j in range(a.batch_rows)}
                         sql="INSERT INTO accounts VALUES "+",".join(f"({k},{v[0]},{v[1]})" for k,v in batch.items())+";"
@@ -229,12 +235,12 @@ def main():
                         elapsed=time.perf_counter_ns()-start
                         assert c.tag==f"INSERT 0 {a.batch_rows}",c.tag
                         accounts.update(batch)
-                        raw.append(dict(engine=kind,trial=trial,workload="batch_insert",operation=i,rows_written=a.batch_rows,latency_ns=elapsed))
+                        raw.append(dict(engine=variant,trial=trial,workload="batch_insert",operation=i,rows_written=a.batch_rows,latency_ns=elapsed))
                     snapshot(c,accounts,orders)
                     if server:
                         c.close();c=None
                         server.close();server=None
-                        server=Server(a.rdb_server.resolve(),d,a.checkpoint_every)
+                        server=Server(a.rdb_server.resolve(),d,a.checkpoint_every,cache)
                         c=Client(pq,kind,server.port)
                         snapshot(c,accounts,orders)
                 finally:
@@ -245,18 +251,18 @@ def main():
                             finally:c.close()
                     finally:
                         if server:server.close()
-            print(f"PASS {kind} trial={trial} exact oracle, tags and final state",flush=True)
+            print(f"PASS {variant} trial={trial} exact oracle, tags and final state",flush=True)
     summary=[]
     for name in dict.fromkeys(r["workload"] for r in raw):
-        for kind in ("rdb","pg"):
+        for kind in variants:
             for trial in range(a.trials):
                 subset=[r for r in raw if r["engine"]==kind and r["trial"]==trial and r["workload"]==name]
                 values=[r["latency_ns"] for r in subset];elapsed=sum(values)
                 summary.append(dict(engine=kind,trial=trial,workload=name,operations=len(values),
                     ops_sec=len(values)*1e9/elapsed,rows_written_sec=sum(r["rows_written"] for r in subset)*1e9/elapsed,
                     p50_ns=percentile(values,.5),p95_ns=percentile(values,.95),p99_ns=percentile(values,.99)))
-        rates=[statistics.median(r["ops_sec"] for r in summary if r["workload"]==name and r["engine"]==k) for k in ("rdb","pg")]
-        print(f"CASE {name} RDB={rates[0]:.1f} PG={rates[1]:.1f} ratio={rates[0]/rates[1]:.3f}",flush=True)
+        rates=[statistics.median(r["ops_sec"] for r in summary if r["workload"]==name and r["engine"]==k) for k in variants]
+        print(f"CASE {name} {labels[0]}={rates[0]:.1f} {labels[1]}={rates[1]:.1f} ratio={rates[0]/rates[1]:.3f}",flush=True)
     for name,rows in [("raw",raw),("summary",summary)]:
         with (a.out/(name+".csv")).open("w",newline="") as f:
             w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)

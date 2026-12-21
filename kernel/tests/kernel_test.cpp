@@ -523,6 +523,57 @@ void idle_gc_and_profile(){
     auto m=e.commit_profile();check(m.accepted==17&&m.requests==17&&m.batches==17&&m.sync_ns>0,"profile accounting");
     auto t=e.begin();check(t.read("a")==16,"idle GC latest");
 }
+void prepared_plans(){
+    for(bool enabled:{false,true}){
+        Temp d;Engine e(d.path,config());Session a(e,enabled),b(e);
+        a.execute("CREATE TABLE pp (id INTEGER PRIMARY KEY, n BIGINT NOT NULL, flag BOOLEAN, note TEXT)");
+        auto insert=a.prepare_wire("INSERT INTO pp (n,id,flag,note) VALUES ($2,$1,$3,$4), (7,$5,false,'fixed')");
+        auto point=a.prepare_wire("SELECT p.note AS label, p.flag, p.n, p.id FROM pp AS p WHERE p.id=$1");
+        auto update=a.prepare_wire("UPDATE pp SET n=$1, flag=$2, note=$3 WHERE id=$4");
+        auto erase=a.prepare_wire("DELETE FROM pp WHERE id=$1");
+        check(insert.plan&&point.plan&&update.plan&&erase.plan,"compiled prepared subset");
+        auto limit=a.prepare_wire("SELECT id FROM pp WHERE id=$1 OFFSET $2");
+        auto aggregate=a.prepare_wire("SELECT count(*) FROM pp WHERE id=$1");
+        auto extra=a.prepare_wire("UPDATE pp SET n=$1 WHERE id=$2 AND flag=true");
+        check(!limit.plan&&!aggregate.plan&&!extra.plan,"generic prepared subset");
+        auto r=a.execute_prepared(insert,{"1","9","true","x' y","2"});
+        check(r.tag=="INSERT 0 2","compiled batch insert tag");
+        check(a.execute_prepared(point,{"1"}).rows==std::vector<WireValues>{{"x' y","t","9","1"}},"compiled typed projection");
+        check(a.execute_prepared(point,{std::nullopt}).rows.empty(),"NULL key comparison");
+        check(a.execute_prepared(point,{"99"}).tag=="SELECT 0","missing key");
+        check(a.execute_prepared(limit,{"1","1"}).rows.empty(),"offset fallback");
+        fails([&]{a.execute_prepared(point,{"2147483648"});});
+        fails([&]{a.execute_prepared(update,{std::nullopt,"f","bad","999"});});
+        fails([&]{a.execute_prepared(update,{"2","maybe","bad","999"});});
+        fails([&]{a.execute_prepared(insert,{"3","9","t","x","2"});});
+        check(a.execute_prepared(point,{"3"}).rows.empty(),"failed batch atomic");
+        // Pinned snapshot can use the original descriptor. The stale writer
+        // must still fail its catalog guard at commit after concurrent DDL.
+        a.execute("BEGIN");b.execute("CREATE INDEX pp_n ON pp (n)");
+        check(a.execute_prepared(point,{"1"}).rows[0][2]=="9","old descriptor in pinned snapshot");
+        check(a.execute_prepared(update,{"12","false","old","1"}).tag=="UPDATE 1","pinned update");
+        fails([&]{a.execute("COMMIT");});
+        // New snapshot: fallback must maintain the newly installed index.
+        check(a.execute_prepared(update,{"12","false",std::nullopt,"1"}).tag=="UPDATE 1","schema fallback update");
+        check(a.execute_wire("SELECT id FROM pp WHERE n=12").rows==std::vector<WireValues>{{"1"}},"fallback updates new index");
+        check(a.execute_prepared(point,{"1"}).rows==std::vector<WireValues>{{std::nullopt,"f","12","1"}},"fallback typed result");
+        check(a.execute_prepared(erase,{"2"}).tag=="DELETE 1","fallback erase");
+        check(a.execute_wire("SELECT id FROM pp WHERE n=7").rows.empty(),"fallback removes index");
+        a.execute("BEGIN");a.execute("DROP INDEX pp_n");
+        check(a.execute_prepared(update,{"15","t","own ddl","1"}).tag=="UPDATE 1","own DDL descriptor");
+        a.execute("ROLLBACK");
+        check(a.execute_prepared(point,{"1"}).rows[0][2]=="12","DDL and data rollback");
+        b.execute("DROP TABLE pp");
+        fails([&]{a.execute_prepared(point,{"1"});});
+        b.execute("CREATE TABLE pp (id INTEGER PRIMARY KEY,n BIGINT NOT NULL,flag BOOLEAN,note TEXT)");
+        check(a.execute_prepared(point,{"1"}).rows.empty(),"same descriptor recreated table");
+        check(a.execute_prepared(insert,{"1","8","t","new","2"}).tag=="INSERT 0 2","recreated insert");
+        b.execute("DROP TABLE pp");
+        b.execute("CREATE TABLE pp (id INTEGER PRIMARY KEY,n TEXT NOT NULL,flag BOOLEAN,note TEXT)");
+        fails([&]{a.execute_prepared(point,{"1"});}); // changed result type
+        fails([&]{a.execute_prepared(update,{"12","f","new","1"});}); // changed parameter type
+    }
+}
 void concurrent(){
     Temp d;std::vector<std::vector<unsigned>> totals(4,std::vector<unsigned>(16));
     {
@@ -547,4 +598,4 @@ void concurrent(){
     {Engine e(d.path,config());auto tx=e.begin();for(unsigned k=0;k<16;++k){unsigned sum=0;for(auto& t:totals)sum+=t[k];check(tx.read("k:"+std::to_string(k)).value_or(0)==sum,"concurrent replay");}}
 }
 }
-int main(int argc,char** argv){try{if(argc>=2)test_shards=std::stoull(argv[1]);if(argc>=3){std::string mode=argv[2];if(mode=="heap")test_merge=RangeMerge::heap;else if(mode=="paged")test_merge=RangeMerge::paged;else if(mode=="concat"){test_merge=RangeMerge::concat;partitioned=true;optimized=true;}else if(mode=="concat-hash")test_merge=RangeMerge::concat;else if(mode=="optimized"||mode=="partitioned"){test_merge=RangeMerge::paged;optimized=true;partitioned=mode=="partitioned";}}dynamic_keys();sql();batch_and_drop();typed();indexes();queries();legacy_indexes();ordered_indexes();joins();shard_ranges();differential_ranges();partition_and_gc();idle_gc_and_profile();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv){try{if(argc>=2)test_shards=std::stoull(argv[1]);if(argc>=3){std::string mode=argv[2];if(mode=="heap")test_merge=RangeMerge::heap;else if(mode=="paged")test_merge=RangeMerge::paged;else if(mode=="concat"){test_merge=RangeMerge::concat;partitioned=true;optimized=true;}else if(mode=="concat-hash")test_merge=RangeMerge::concat;else if(mode=="optimized"||mode=="partitioned"){test_merge=RangeMerge::paged;optimized=true;partitioned=mode=="partitioned";}}dynamic_keys();sql();batch_and_drop();typed();indexes();queries();legacy_indexes();ordered_indexes();joins();shard_ranges();differential_ranges();partition_and_gc();idle_gc_and_profile();prepared_plans();concurrent();std::cout<<"PASS dynamic keys, tombstones, pinned scans, rollback, catalog, SQL PK, typed schema constraints, binary values, transactional secondary indexes and DDL guards, grouping, aggregate bounds, sorting, ordered composite indexes and scan metrics, prepared plans/fallback, concurrent overlapping writes and recovery\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

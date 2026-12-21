@@ -33,6 +33,13 @@ jobs:
         run: python3 benchmarks/postgresql/wire.py --rdb-server build/kernel/rdb-server --rows 512 --ops 40 --batch-rows 16 --trials 3 --out results/pg-wire-pilot
       - name: Same libpq prepared TCP pilot
         run: python3 benchmarks/postgresql/wire.py --rdb-server build/kernel/rdb-server --rows 512 --ops 40 --batch-rows 16 --trials 3 --prepared --out results/pg-prepared-pilot
+      - name: Native prepared ablation (no TCP or commit in timer)
+        run: |
+          mkdir -p results/rdb-plan-ablation
+          set -o pipefail
+          build/kernel/rdb-prepared-native 2000 5 | tee results/rdb-plan-ablation/native.txt
+      - name: Prepared plan cache ablation (same RDB durability and TCP)
+        run: python3 benchmarks/postgresql/wire.py --rdb-server build/kernel/rdb-server --rows 512 --ops 40 --batch-rows 16 --trials 3 --cache-ablation --out results/rdb-plan-ablation
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -41,6 +48,7 @@ jobs:
             results/pg-pilot/
             results/pg-wire-pilot/
             results/pg-prepared-pilot/
+            results/rdb-plan-ablation/
       - name: Stop isolated PostgreSQL
         if: always()
         run: |

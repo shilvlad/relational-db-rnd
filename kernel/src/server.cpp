@@ -161,8 +161,8 @@ struct Portal{
     bool executed=false;
 };
 constexpr size_t max_objects=32;
-void serve(int fd,Engine& engine){
-    Session session(engine);bool failed=false,extended_error=false,cycle=false;
+void serve(int fd,Engine& engine,bool plan_cache){
+    Session session(engine,plan_cache);bool failed=false,extended_error=false,cycle=false;
     std::map<std::string,std::shared_ptr<WirePreparation>> statements;
     std::map<std::string,Portal> portals;
     auto close_statement=[&](const std::string& name){
@@ -286,8 +286,8 @@ struct Connection{
 };
 }
 int main(int argc,char** argv)try{
-    require(argc>=2&&argc%2==0,"usage: rdb-server DATABASE_DIRECTORY [--port N] [--clients N] [--shards N] [--checkpoint-every N] [--idle-timeout-sec N]");
-    size_t port=55433,max_clients=16,idle_timeout=60;Options options;
+    require(argc>=2&&argc%2==0,"usage: rdb-server DATABASE_DIRECTORY [--port N] [--clients N] [--shards N] [--checkpoint-every N] [--idle-timeout-sec N] [--prepared-plan-cache 0|1]");
+    size_t port=55433,max_clients=16,idle_timeout=60;Options options;bool plan_cache=true;
     for(int i=2;i<argc;i+=2){
         std::string k=argv[i];
         if(k=="--port")port=number(argv[i+1],0,65535);
@@ -295,6 +295,7 @@ int main(int argc,char** argv)try{
         else if(k=="--shards")options.shards=number(argv[i+1],1,64);
         else if(k=="--checkpoint-every")options.checkpoint_every=number(argv[i+1],0,1000000000);
         else if(k=="--idle-timeout-sec")idle_timeout=number(argv[i+1],1,3600);
+        else if(k=="--prepared-plan-cache")plan_cache=number(argv[i+1],0,1)!=0;
         else throw std::runtime_error("unknown server option");
     }
     std::signal(SIGINT,stop_signal);std::signal(SIGTERM,stop_signal);std::signal(SIGPIPE,SIG_IGN);
@@ -332,8 +333,8 @@ int main(int argc,char** argv)try{
             if(::setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&nodelay,sizeof(nodelay))!=0){::close(fd);continue;}
             auto c=std::make_unique<Connection>();c->fd=fd;auto* ptr=c.get();
             try{
-                c->thread=std::thread([ptr,&engine]{
-                    try{serve(ptr->fd,engine);}catch(const std::exception& e){try{error(ptr->fd,"08P01",e.what());}catch(...){}}
+                c->thread=std::thread([ptr,&engine,plan_cache]{
+                    try{serve(ptr->fd,engine,plan_cache);}catch(const std::exception& e){try{error(ptr->fd,"08P01",e.what());}catch(...){}}
                     {std::lock_guard l(ptr->mutex);::close(ptr->fd);ptr->fd=-1;}
                     ptr->done.store(true);
                 });
